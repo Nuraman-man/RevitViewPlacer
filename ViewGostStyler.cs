@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Linq;
 using System.Text.RegularExpressions;
 using Autodesk.Revit.DB;
+using Autodesk.Revit.DB.ExtensibleStorage;
 
 namespace RevitViewPlacer
 {
@@ -40,6 +41,52 @@ namespace RevitViewPlacer
         private const double MmToFeet = 1.0 / 304.8;
         private const string GostAnnotationComment = "GOST_MARK";
         private const string GostGroundComment = "GOST_GROUND";
+
+        public const string GostLineSubcategoryName = "АР_ГОСТ_Линии";
+        public const string GostGroundSubcategoryName = "АР_ГОСТ_Линии_Широкие";
+
+        private static readonly Guid GostStorageGuid = new Guid("4A7E004B-3D40-410E-9218-E16DF77579F2");
+        private static Schema? _gostSchema;
+
+        private static Schema GetOrCreateGostSchema()
+        {
+            if (_gostSchema != null) return _gostSchema;
+            _gostSchema = Schema.Lookup(GostStorageGuid);
+            if (_gostSchema == null)
+            {
+                SchemaBuilder builder = new SchemaBuilder(GostStorageGuid);
+                builder.SetReadAccessLevel(AccessLevel.Public);
+                builder.SetWriteAccessLevel(AccessLevel.Public);
+                builder.SetSchemaName("GostAnnotationMarker");
+                builder.AddSimpleField("Tag", typeof(string));
+                _gostSchema = builder.Finish();
+            }
+            return _gostSchema;
+        }
+
+        public static GraphicsStyle? GetOrCreateGostLineStyle(Document doc, string name, byte r, byte g, byte b, int weight)
+        {
+            try
+            {
+                Category linesCat = doc.Settings.Categories.get_Item(BuiltInCategory.OST_Lines);
+                foreach (Category subCat in linesCat.SubCategories)
+                {
+                    if (subCat.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return subCat.GetGraphicsStyle(GraphicsStyleType.Projection);
+                    }
+                }
+
+                Category newSubCat = doc.Settings.Categories.NewSubcategory(linesCat, name);
+                newSubCat.LineColor = new Color(r, g, b);
+                newSubCat.SetLineWeight(weight, GraphicsStyleType.Projection);
+                return newSubCat.GetGraphicsStyle(GraphicsStyleType.Projection);
+            }
+            catch
+            {
+                return null;
+            }
+        }
 
         /// <summary>
         /// Главный метод: полностью приводит архитектурный вид в порядок по ГОСТ РК и СН РК.
@@ -316,8 +363,8 @@ namespace RevitViewPlacer
             double scaleFt = scale * MmToFeet;
 
             // 2. Стили линий и шрифты
-            GraphicsStyle? wideStyle = GetWideLineStyle(doc);
-            GraphicsStyle? thinStyle = GetThinLineStyle(doc);
+            GraphicsStyle? wideStyle = GetOrCreateGostLineStyle(doc, GostGroundSubcategoryName, 0, 0, 0, 4) ?? GetWideLineStyle(doc);
+            GraphicsStyle? thinStyle = GetOrCreateGostLineStyle(doc, GostLineSubcategoryName, 0, 0, 0, 1) ?? GetThinLineStyle(doc);
 
             ElementId fontMarkId = GetOrCreateGostTextType(doc, 2.5, bold: true, "Отметки");
             ElementId fontLayerId = GetOrCreateGostTextType(doc, 2.1, bold: false, "ПирогСлой");
@@ -898,32 +945,8 @@ namespace RevitViewPlacer
                     thinStyle: thinStyle,
                     arrowPointingUp: false);
 
-                // 3. Выносная «этажерка» пирога пола 1-го этажа / перекрытия
-                double floorElevationFt = markItems.FirstOrDefault(m => Math.Abs(m.ElevationFt * 0.3048) < 0.1)?.ElevationFt ?? 0.0;
-                double uFloorFlag = uMin + ((uMax - uMin) * 0.16);
-                double vFloorSlab = floorElevationFt - origin.Z;
-                double vFloorFlag = vFloorSlab + (16.0 * scaleFt);
-                XYZ floorLeaderStart = origin + (uFloorFlag * rightDir) + (vFloorSlab * upDir);
-
-                (string Name, string Thickness)[] floorLayers =
-                [
-                    ("Покрытие пола (керамогранитная плитка)", "– 15 мм"),
-                    ("Клеевой состав для плитки", "– 5 мм"),
-                    ("Цементно-песчаная стяжка армированная", "– 40 мм"),
-                    ("Звукоизоляционная мембрана", "– 5 мм"),
-                    ("Теплоизоляция (экструдированный пенополистирол)", "– 50 мм"),
-                    ("Монолитная железобетонная плита", "– 200 мм"),
-                    ("Штукатурка потолочная / шпатлевка", "– 5 мм")
-                ];
-
-                DrawGostFlagCallout(doc, view, origin, rightDir, upDir,
-                    uLeft: uFloorFlag, vBottom: vFloorFlag,
-                    leaderStartPoint: floorLeaderStart,
-                    layers: floorLayers,
-                    scaleFt: scaleFt,
-                    fontLayerId: fontLayerId,
-                    thinStyle: thinStyle,
-                    arrowPointingUp: true);
+                // 3. Выносная «этажерка» пирога пола временно отключена по запросу пользователя ("оставь только материалы крыши на время")
+                // (При необходимости может быть снова включена)
             }
             catch { }
         }
@@ -1452,33 +1475,134 @@ namespace RevitViewPlacer
         }
 
         /// <summary>
-        /// Удаляет ранее построенные плагином высотные отметки, оси и линию земли.
+        /// Надежно и полностью удаляет ранее построенные плагином выноски пирогов, высотные отметки, оси и линию земли.
+        /// Очищает как элементы с ExtensibleStorage / спец-стилями линий, так и старые текстовые надписи и кривые.
         /// </summary>
-        private static void CleanPreviousGostAnnotations(Document doc, View view)
+        public static void CleanPreviousGostAnnotations(Document doc, View view)
         {
             try
             {
                 List<ElementId> toDelete = [];
+                Schema? schema = null;
+                try { schema = Schema.Lookup(GostStorageGuid); } catch { }
 
-                var curves = new FilteredElementCollector(doc, view.Id)
-                    .OfClass(typeof(CurveElement))
-                    .Where(c =>
-                    {
-                        string? cmt = c.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)?.AsString();
-                        return cmt is GostAnnotationComment or GostGroundComment;
-                    })
-                    .Select(c => c.Id);
-                toDelete.AddRange(curves);
-
+                // 1. Поиск и удаление TextNote
                 var notes = new FilteredElementCollector(doc, view.Id)
                     .OfClass(typeof(TextNote))
-                    .Where(t =>
+                    .Cast<TextNote>()
+                    .ToList();
+
+                foreach (TextNote note in notes)
+                {
+                    bool match = false;
+                    if (schema != null)
                     {
-                        string? cmt = t.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)?.AsString();
-                        return cmt == GostAnnotationComment;
-                    })
-                    .Select(t => t.Id);
-                toDelete.AddRange(notes);
+                        try
+                        {
+                            Entity ent = note.GetEntity(schema);
+                            if (ent.IsValid()) match = true;
+                        }
+                        catch { }
+                    }
+
+                    if (!match)
+                    {
+                        TextNoteType? tType = doc.GetElement(note.GetTypeId()) as TextNoteType;
+                        string typeName = tType?.Name ?? string.Empty;
+                        string text = note.Text ?? string.Empty;
+
+                        if (typeName.StartsWith("АР_ГОСТ_", StringComparison.OrdinalIgnoreCase) ||
+                            typeName.Contains("Пирог", StringComparison.OrdinalIgnoreCase) ||
+                            typeName.Contains("Отметк", StringComparison.OrdinalIgnoreCase) ||
+                            typeName.Contains("Ось", StringComparison.OrdinalIgnoreCase) ||
+                            typeName.Contains("Табл", StringComparison.OrdinalIgnoreCase))
+                        {
+                            match = true;
+                        }
+                        else if (text.Contains("мембрана", StringComparison.OrdinalIgnoreCase) ||
+                                 text.Contains("стяжка", StringComparison.OrdinalIgnoreCase) ||
+                                 text.Contains("гравий", StringComparison.OrdinalIgnoreCase) ||
+                                 text.Contains("Теплоизоляция", StringComparison.OrdinalIgnoreCase) ||
+                                 text.Contains("Пароизоляционная", StringComparison.OrdinalIgnoreCase) ||
+                                 text.Contains("плита покрытия", StringComparison.OrdinalIgnoreCase) ||
+                                 text.Contains("Покрытие пола", StringComparison.OrdinalIgnoreCase) ||
+                                 text.Contains("минеральная вата", StringComparison.OrdinalIgnoreCase) ||
+                                 text.Contains("керамогранит", StringComparison.OrdinalIgnoreCase) ||
+                                 text.Contains("Штукатурка", StringComparison.OrdinalIgnoreCase) ||
+                                 text.Contains("Ведомость", StringComparison.OrdinalIgnoreCase) ||
+                                 text.Contains("Состав", StringComparison.OrdinalIgnoreCase) ||
+                                 Regex.IsMatch(text, @"^–\s*\d+\s*мм$") ||
+                                 Regex.IsMatch(text, @"^[±+-]\d+,\d{3}$"))
+                        {
+                            match = true;
+                        }
+                    }
+
+                    if (match)
+                    {
+                        toDelete.Add(note.Id);
+                    }
+                }
+
+                // 2. Поиск и удаление CurveElement (DetailCurve)
+                var curves = new FilteredElementCollector(doc, view.Id)
+                    .OfClass(typeof(CurveElement))
+                    .Cast<CurveElement>()
+                    .ToList();
+
+                foreach (CurveElement ce in curves)
+                {
+                    bool match = false;
+                    if (schema != null)
+                    {
+                        try
+                        {
+                            Entity ent = ce.GetEntity(schema);
+                            if (ent.IsValid()) match = true;
+                        }
+                        catch { }
+                    }
+
+                    if (!match)
+                    {
+                        string styleName = ce.LineStyle?.Name ?? string.Empty;
+                        if (styleName.StartsWith("АР_ГОСТ_", StringComparison.OrdinalIgnoreCase))
+                        {
+                            match = true;
+                        }
+                        else if (view.ViewType is ViewType.Section or ViewType.Elevation)
+                        {
+                            if (ce is DetailCurve dc && dc.GeometryCurve != null)
+                            {
+                                Curve geom = dc.GeometryCurve;
+                                if (geom is Arc arc)
+                                {
+                                    // Окружности марок координационных осей
+                                    double rMm = arc.Radius / MmToFeet;
+                                    if (rMm is >= 2.0 and <= 1500.0) match = true;
+                                }
+                                else if (geom is Line line)
+                                {
+                                    double lenMm = line.Length / MmToFeet;
+                                    XYZ dir = line.Direction;
+                                    bool is45Deg = Math.Abs(Math.Abs(dir.Z) - Math.Sqrt(0.5)) < 0.08;
+                                    bool isHoriz = Math.Abs(dir.Z) < 1e-3;
+                                    bool isVert = Math.Abs(dir.X) < 1e-3 && Math.Abs(dir.Y) < 1e-3;
+
+                                    if (is45Deg && lenMm < 2500.0) match = true;
+                                    else if (isHoriz && lenMm < 20000.0) match = true;
+                                    else if (isVert && lenMm < 20000.0) match = true;
+                                    else if (isHoriz && styleName.Contains("Широк", StringComparison.OrdinalIgnoreCase)) match = true;
+                                }
+                            }
+                        }
+                    }
+
+                    if (match)
+                    {
+                        toDelete.Add(ce.Id);
+                    }
+                }
 
                 if (toDelete.Count > 0)
                 {
@@ -1488,8 +1612,17 @@ namespace RevitViewPlacer
             catch { }
         }
 
-        private static void TagGostElement(Element element, string tag)
+        public static void TagGostElement(Element element, string tag)
         {
+            try
+            {
+                Schema schema = GetOrCreateGostSchema();
+                Entity entity = new Entity(schema);
+                entity.Set("Tag", tag);
+                element.SetEntity(entity);
+            }
+            catch { }
+
             try
             {
                 Parameter? param = element.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS);

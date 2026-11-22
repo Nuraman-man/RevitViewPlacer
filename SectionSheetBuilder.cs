@@ -271,23 +271,11 @@ namespace RevitViewPlacer
         {
             List<ConstructionCallout> callouts = [];
 
-            // 1. Кровля (Кр-1)
+            // 1. Кровля (Кр-1) — по запросу пользователя временно оставляем ТОЛЬКО материалы крыши
             ConstructionCallout? roofCallout = ExtractRoofCallout(doc);
             callouts.Add(roofCallout ?? GetDefaultRoofCallout());
 
-            // 2. Междуэтажное перекрытие (Пр-1)
-            ConstructionCallout? floorCallout = ExtractFloorCallout(doc);
-            callouts.Add(floorCallout ?? GetDefaultFloorCallout());
-
-            // 3. Пол 1 этажа (П-1)
-            callouts.Add(GetDefaultGroundFloorCallout());
-
-            // 4. Наружная стена (Стен-1)
-            ConstructionCallout? wallCallout = ExtractWallCallout(doc);
-            if (wallCallout != null)
-            {
-                callouts.Add(wallCallout);
-            }
+            // 2. Междуэтажное перекрытие, пол по грунту и стены временно скрыты ("оставь только материалы крыши на время")
 
             return callouts;
         }
@@ -498,8 +486,31 @@ namespace RevitViewPlacer
                     .WherePasses(new ElementMulticlassFilter(new List<Type> { typeof(TextNote), typeof(DetailCurve) }))
                     .Where(e =>
                     {
-                        string comment = e.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)?.AsString() ?? string.Empty;
-                        return comment == SectionTableComment;
+                        if (e is TextNote tn)
+                        {
+                            TextNoteType? tType = doc.GetElement(tn.GetTypeId()) as TextNoteType;
+                            string typeName = tType?.Name ?? string.Empty;
+                            string text = tn.Text ?? string.Empty;
+                            return typeName.StartsWith("АР_ГОСТ_", StringComparison.OrdinalIgnoreCase) ||
+                                   typeName.Contains("Табл", StringComparison.OrdinalIgnoreCase) ||
+                                   text.Contains("Ведомость", StringComparison.OrdinalIgnoreCase) ||
+                                   text.Contains("Конструкция", StringComparison.OrdinalIgnoreCase) ||
+                                   text.Contains("Кр-1") || text.Contains("Пр-1") || text.Contains("П-1") ||
+                                   text.Contains("мембрана", StringComparison.OrdinalIgnoreCase) ||
+                                   text.Contains("стяжка", StringComparison.OrdinalIgnoreCase);
+                        }
+                        else if (e is DetailCurve dc)
+                        {
+                            string styleName = dc.LineStyle?.Name ?? string.Empty;
+                            if (styleName.StartsWith("АР_ГОСТ_", StringComparison.OrdinalIgnoreCase)) return true;
+
+                            BoundingBoxXYZ? bbox = dc.get_BoundingBox(sheet);
+                            if (bbox != null && bbox.Min.X >= colLeftXFt - (10.0 * MmToFeet))
+                            {
+                                return true;
+                            }
+                        }
+                        return false;
                     })
                     .Select(e => e.Id)
                     .ToList();
@@ -862,6 +873,11 @@ namespace RevitViewPlacer
             {
                 Line line = Line.CreateBound(p0, p1);
                 DetailCurve curve = doc.Create.NewDetailCurve(sheet, line);
+                GraphicsStyle? style = ViewGostStyler.GetOrCreateGostLineStyle(doc, ViewGostStyler.GostLineSubcategoryName, 0, 0, 0, 1);
+                if (style != null)
+                {
+                    try { curve.LineStyle = style; } catch { }
+                }
                 TagElement(curve, SectionTableComment);
             }
             catch
@@ -905,15 +921,7 @@ namespace RevitViewPlacer
 
         private static void TagElement(Element elem, string tag)
         {
-            try
-            {
-                Parameter? p = elem.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS);
-                if (p is { IsReadOnly: false })
-                {
-                    p.Set(tag);
-                }
-            }
-            catch { }
+            ViewGostStyler.TagGostElement(elem, tag);
         }
 
         private static ElementId GetOrCreateGostTextType(Document doc, double heightMm, bool bold, string suffix)

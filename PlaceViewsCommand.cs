@@ -175,6 +175,9 @@ namespace RevitViewPlacer
                     // Приводим в порядок координационные оси проекта по ГОСТ (1, 2, 3... слева направо, А, Б, В... снизу вверх)
                     GostGridManager.RenumberExistingGridsByGost(doc);
 
+                    // Полная очистка старых аннотаций, выносок материалов и таблиц, созданных предыдущими запусками
+                    PurgeAllPreviousPluginArtifacts(doc);
+
                     // Формируем множество выбранных пользователем ElementId видов и словарь пользовательских масштабов
                     HashSet<ElementId> selectedViewIds = gostStamp.SelectedViewIds != null
                         ? gostStamp.SelectedViewIds.Select(idVal => new ElementId(idVal)).ToHashSet()
@@ -1231,6 +1234,51 @@ namespace RevitViewPlacer
             }
 
             return upgradedCount;
+        }
+
+        /// <summary>
+        /// Выполняет полную очистку старых элементов, созданных предыдущими запусками плагина,
+        /// чтобы они не накладывались и не мешали новой генерации:
+        /// 1. Во всех архитектурных видах (разрезах, фасадах, планах) удаляет старые выноски пирогов, отметки, оси и землю.
+        /// 2. На существующих листах АР удаляет старые 2D-таблицы ведомостей, линии и служебные надписи.
+        /// </summary>
+        private static void PurgeAllPreviousPluginArtifacts(Document doc)
+        {
+            try
+            {
+                // 1. Очистка видов проекта (разрезы, фасады, планы)
+                var allViews = new FilteredElementCollector(doc)
+                    .OfClass(typeof(View))
+                    .Cast<View>()
+                    .Where(v => !v.IsTemplate && v.ViewType is ViewType.Section or ViewType.Elevation or ViewType.FloorPlan)
+                    .ToList();
+
+                foreach (View v in allViews)
+                {
+                    ViewGostStyler.CleanPreviousGostAnnotations(doc, v);
+                }
+
+                // 2. Очистка старых 2D-таблиц и аннотаций, нанесенных прямо на листы
+                var allSheets = new FilteredElementCollector(doc)
+                    .OfClass(typeof(ViewSheet))
+                    .Cast<ViewSheet>()
+                    .Where(s => !s.IsTemplate && (s.SheetNumber.StartsWith("АР-", StringComparison.OrdinalIgnoreCase) || s.SheetNumber.Equals("ГП-1", StringComparison.OrdinalIgnoreCase)))
+                    .ToList();
+
+                foreach (ViewSheet s in allSheets)
+                {
+                    List<ElementId> sheetNotesAndLines = new FilteredElementCollector(doc, s.Id)
+                        .WherePasses(new ElementMulticlassFilter(new List<Type> { typeof(TextNote), typeof(DetailCurve) }))
+                        .Select(e => e.Id)
+                        .ToList();
+
+                    if (sheetNotesAndLines.Count > 0)
+                    {
+                        try { doc.Delete(sheetNotesAndLines); } catch { }
+                    }
+                }
+            }
+            catch { }
         }
 
         private static int RemoveUnselectedExistingArSheets(
