@@ -1256,6 +1256,10 @@ namespace RevitViewPlacer
                 foreach (View v in allViews)
                 {
                     ViewGostStyler.CleanPreviousGostAnnotations(doc, v);
+                    if (v is ViewPlan planView)
+                    {
+                        GostGridManager.CleanPreviousPlanAxisDimensions(doc, planView);
+                    }
                 }
 
                 // 2. Очистка старых 2D-таблиц и аннотаций, нанесенных прямо на листы

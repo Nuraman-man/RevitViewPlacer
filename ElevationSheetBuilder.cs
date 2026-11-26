@@ -151,7 +151,7 @@ namespace RevitViewPlacer
             // 2. Северный (в осях N–1): наблюдатель на Севере (Y > bMaxY), смотрит на Юг (-Y), вправо на чертеже = -X (от оси N к 1)
             // 3. Восточный (в осях А–Я): наблюдатель на Востоке (X > bMaxX), смотрит на Запад (-X), вправо на чертеже = +Y (от оси А к Я)
             // 4. Западный (в осях Я–А): наблюдатель на Западе (X < bMinX), смотрит на Восток (+X), вправо на чертеже = -Y (от оси Я к А)
-            double offsetFrontFt = 4500.0 * MmToFeet;
+            double offsetFrontFt = 8000.0 * MmToFeet;
 
             List<FacadeDefinition> defs =
             [
@@ -161,9 +161,9 @@ namespace RevitViewPlacer
                     AxesGostTitle: $"Фасад в осях {numStart}–{numEnd}",
                     MarkerPoint: new XYZ(centerX, bMinY - offsetFrontFt, baseZ),
                     TargetRightDir: XYZ.BasisX,
-                    HalfWidthFt: (widthX * 0.55) + (4000.0 * MmToFeet),
-                    HeightAboveFt: heightZ + (2500.0 * MmToFeet),
-                    FarClipDepthFt: lengthY + (10000.0 * MmToFeet)
+                    HalfWidthFt: (widthX * 0.70) + (10000.0 * MmToFeet),
+                    HeightAboveFt: heightZ + (5000.0 * MmToFeet),
+                    FarClipDepthFt: Math.Max(500000.0 * MmToFeet, lengthY + (50000.0 * MmToFeet))
                 ),
                 new FacadeDefinition(
                     Code: "NORTH",
@@ -171,9 +171,9 @@ namespace RevitViewPlacer
                     AxesGostTitle: $"Фасад в осях {numEnd}–{numStart}",
                     MarkerPoint: new XYZ(centerX, bMaxY + offsetFrontFt, baseZ),
                     TargetRightDir: -XYZ.BasisX,
-                    HalfWidthFt: (widthX * 0.55) + (4000.0 * MmToFeet),
-                    HeightAboveFt: heightZ + (2500.0 * MmToFeet),
-                    FarClipDepthFt: lengthY + (10000.0 * MmToFeet)
+                    HalfWidthFt: (widthX * 0.70) + (10000.0 * MmToFeet),
+                    HeightAboveFt: heightZ + (5000.0 * MmToFeet),
+                    FarClipDepthFt: Math.Max(500000.0 * MmToFeet, lengthY + (50000.0 * MmToFeet))
                 ),
                 new FacadeDefinition(
                     Code: "EAST",
@@ -181,9 +181,9 @@ namespace RevitViewPlacer
                     AxesGostTitle: $"Фасад в осях {letStart}–{letEnd}",
                     MarkerPoint: new XYZ(bMaxX + offsetFrontFt, centerY, baseZ),
                     TargetRightDir: XYZ.BasisY,
-                    HalfWidthFt: (lengthY * 0.55) + (4000.0 * MmToFeet),
-                    HeightAboveFt: heightZ + (2500.0 * MmToFeet),
-                    FarClipDepthFt: widthX + (10000.0 * MmToFeet)
+                    HalfWidthFt: (lengthY * 0.70) + (10000.0 * MmToFeet),
+                    HeightAboveFt: heightZ + (5000.0 * MmToFeet),
+                    FarClipDepthFt: Math.Max(500000.0 * MmToFeet, widthX + (50000.0 * MmToFeet))
                 ),
                 new FacadeDefinition(
                     Code: "WEST",
@@ -191,9 +191,9 @@ namespace RevitViewPlacer
                     AxesGostTitle: $"Фасад в осях {letEnd}–{letStart}",
                     MarkerPoint: new XYZ(bMinX - offsetFrontFt, centerY, baseZ),
                     TargetRightDir: -XYZ.BasisY,
-                    HalfWidthFt: (lengthY * 0.55) + (4000.0 * MmToFeet),
-                    HeightAboveFt: heightZ + (2500.0 * MmToFeet),
-                    FarClipDepthFt: widthX + (10000.0 * MmToFeet)
+                    HalfWidthFt: (lengthY * 0.70) + (10000.0 * MmToFeet),
+                    HeightAboveFt: heightZ + (5000.0 * MmToFeet),
+                    FarClipDepthFt: Math.Max(500000.0 * MmToFeet, widthX + (50000.0 * MmToFeet))
                 )
             ];
 
@@ -280,13 +280,13 @@ namespace RevitViewPlacer
                 Parameter? farClipActive = elevView.get_Parameter(BuiltInParameter.VIEWER_BOUND_ACTIVE_FAR);
                 if (farClipActive is { IsReadOnly: false })
                 {
-                    farClipActive.Set(1);
+                    farClipActive.Set(0); // Отключаем секущую глубину (No Clip), чтобы фасад гарантированно не обрезался
                 }
 
                 Parameter? farClipOffset = elevView.get_Parameter(BuiltInParameter.VIEWER_BOUND_OFFSET_FAR);
                 if (farClipOffset is { IsReadOnly: false })
                 {
-                    farClipOffset.Set(fd.FarClipDepthFt);
+                    farClipOffset.Set(Math.Max(500000.0 * MmToFeet, fd.FarClipDepthFt));
                 }
             }
             catch { }
@@ -297,14 +297,16 @@ namespace RevitViewPlacer
                 Transform t = cb.Transform;
                 XYZ origin = t.Origin;
 
-                double vMin = (bMinZ - (2000.0 * MmToFeet)) - origin.Z;
-                double vMax = (bMaxZ + (3000.0 * MmToFeet)) - origin.Z;
+                double vMin = (bMinZ - (4000.0 * MmToFeet)) - origin.Z;
+                double vMax = (bMaxZ + (6000.0 * MmToFeet)) - origin.Z;
+                double minZ = Math.Min(cb.Min.Z, -1000.0 * MmToFeet);
+                double maxZ = Math.Max(cb.Max.Z, 500000.0 * MmToFeet);
 
                 elevView.CropBox = new BoundingBoxXYZ
                 {
                     Transform = t,
-                    Min = new XYZ(-fd.HalfWidthFt, vMin, cb.Min.Z),
-                    Max = new XYZ(fd.HalfWidthFt, vMax, cb.Max.Z)
+                    Min = new XYZ(-fd.HalfWidthFt, vMin, minZ),
+                    Max = new XYZ(fd.HalfWidthFt, vMax, maxZ)
                 };
                 elevView.CropBoxActive = true;
                 elevView.CropBoxVisible = false;

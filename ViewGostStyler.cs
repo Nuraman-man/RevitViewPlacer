@@ -299,20 +299,37 @@ namespace RevitViewPlacer
         {
             try
             {
-                Parameter? farClipActive = viewSection.get_Parameter(BuiltInParameter.VIEWER_BOUND_ACTIVE_FAR);
-                if (farClipActive is { IsReadOnly: false })
+                if (viewSection.ViewType == ViewType.Elevation)
                 {
-                    farClipActive.Set(1);
-                }
-
-                Parameter? farClipOffset = viewSection.get_Parameter(BuiltInParameter.VIEWER_BOUND_OFFSET_FAR);
-                if (farClipOffset is { IsReadOnly: false })
-                {
-                    double curVal = farClipOffset.AsDouble();
-                    double desiredFarFt = viewSection.ViewType == ViewType.Elevation ? 12000.0 * MmToFeet : 8000.0 * MmToFeet;
-                    if (curVal > 25000.0 * MmToFeet || curVal < 1000.0 * MmToFeet)
+                    // Для фасадов: глубина обзора никогда не должна обрезать фасад здания!
+                    // Устанавливаем запас 500 метров и отключаем принудительную секущую плоскость (No Clip)
+                    Parameter? farClipOffset = viewSection.get_Parameter(BuiltInParameter.VIEWER_BOUND_OFFSET_FAR);
+                    if (farClipOffset is { IsReadOnly: false })
                     {
-                        farClipOffset.Set(desiredFarFt);
+                        double curVal = farClipOffset.AsDouble();
+                        if (curVal < 100000.0 * MmToFeet)
+                        {
+                            farClipOffset.Set(500000.0 * MmToFeet); // 500 метров
+                        }
+                    }
+
+                    Parameter? farClipActive = viewSection.get_Parameter(BuiltInParameter.VIEWER_BOUND_ACTIVE_FAR);
+                    if (farClipActive is { IsReadOnly: false })
+                    {
+                        farClipActive.Set(0);
+                    }
+                }
+                else
+                {
+                    // Для разрезов: глубина секущего диапазона не менее 50 метров
+                    Parameter? farClipOffset = viewSection.get_Parameter(BuiltInParameter.VIEWER_BOUND_OFFSET_FAR);
+                    if (farClipOffset is { IsReadOnly: false })
+                    {
+                        double curVal = farClipOffset.AsDouble();
+                        if (curVal < 15000.0 * MmToFeet)
+                        {
+                            farClipOffset.Set(50000.0 * MmToFeet); // 50 метров
+                        }
                     }
                 }
             }
@@ -1237,20 +1254,24 @@ namespace RevitViewPlacer
                 double vGround = groundZFt - origin.Z;
                 double vRoof = roofZFt - origin.Z;
 
-                // Запас слева (под строчку отметок высот: выноска 16 мм + полочка 14 мм + поля = 38 мм)
-                double leftPadFt = 38.0 * scaleFt;
-                // Запас справа: для разрезов правые отметки исключены (справа таблица ведомостей), поэтому запас минимальный (8 мм)
-                double rightPadFt = (isSection ? 8.0 : 38.0) * scaleFt;
-                // Запас снизу (под линию земли, две размерные линии и кружки осей Ø8 мм на отметке -25 мм: 33 мм)
-                double bottomPadFt = 33.0 * scaleFt;
-                // Запас сверху (под отметку конька и этажерку кровли: 45 мм)
-                double topPadFt = (isSection ? 45.0 : 25.0) * scaleFt;
+                // Запас слева (под строчку отметок высот: выноска 16 мм + полочка 14 мм + поля = 45 мм)
+                double leftPadFt = 45.0 * scaleFt;
+                // Запас справа: для разрезов правые отметки исключены (12 мм), для фасадов под отметки 45 мм
+                double rightPadFt = (isSection ? 12.0 : 45.0) * scaleFt;
+                // Запас снизу (под линию земли, две размерные линии и кружки осей Ø8 мм на отметке -32 мм: 45 мм)
+                double bottomPadFt = 45.0 * scaleFt;
+                // Запас сверху (под отметку конька и этажерку кровли: 55 мм для разреза, 35 мм для фасада)
+                double topPadFt = (isSection ? 55.0 : 35.0) * scaleFt;
+
+                BoundingBoxXYZ curCb = view.CropBox;
+                double minZ = Math.Min(curCb.Min.Z, -1000.0 * MmToFeet);
+                double maxZ = Math.Max(curCb.Max.Z, 500000.0 * MmToFeet);
 
                 BoundingBoxXYZ cropBox = new BoundingBoxXYZ
                 {
                     Transform = t,
-                    Min = new XYZ(uMin - leftPadFt, vGround - bottomPadFt, view.CropBox.Min.Z),
-                    Max = new XYZ(uMax + rightPadFt, vRoof + topPadFt, view.CropBox.Max.Z)
+                    Min = new XYZ(uMin - leftPadFt, vGround - bottomPadFt, minZ),
+                    Max = new XYZ(uMax + rightPadFt, vRoof + topPadFt, maxZ)
                 };
 
                 view.CropBox = cropBox;
@@ -1593,6 +1614,26 @@ namespace RevitViewPlacer
                                     else if (isHoriz && lenMm < 20000.0) match = true;
                                     else if (isVert && lenMm < 20000.0) match = true;
                                     else if (isHoriz && styleName.Contains("Широк", StringComparison.OrdinalIgnoreCase)) match = true;
+                                }
+                            }
+                        }
+                        else if (view.ViewType is ViewType.FloorPlan or ViewType.AreaPlan or ViewType.EngineeringPlan)
+                        {
+                            if (ce is DetailCurve dc && dc.GeometryCurve is Line line)
+                            {
+                                double lenMm = line.Length / MmToFeet;
+                                XYZ dir = line.Direction;
+                                bool is45Deg = Math.Abs(Math.Abs(dir.X) - Math.Sqrt(0.5)) < 0.08 && Math.Abs(Math.Abs(dir.Y) - Math.Sqrt(0.5)) < 0.08;
+                                bool isHoriz = Math.Abs(dir.Y) < 1e-3;
+                                bool isVert = Math.Abs(dir.X) < 1e-3;
+
+                                if (is45Deg && lenMm < 2500.0) match = true;
+                                else if ((isHoriz || isVert) && lenMm < 60000.0 &&
+                                         (styleName.Contains("Тонк", StringComparison.OrdinalIgnoreCase) ||
+                                          styleName.Contains("Thin", StringComparison.OrdinalIgnoreCase) ||
+                                          string.IsNullOrEmpty(styleName)))
+                                {
+                                    match = true;
                                 }
                             }
                         }

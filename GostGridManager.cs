@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Text.RegularExpressions;
 using Autodesk.Revit.DB;
 
 namespace RevitViewPlacer
@@ -446,20 +447,20 @@ namespace RevitViewPlacer
                 bMaxY = Math.Max(bMaxY, activeHoriz.Last().Coord);
             }
 
-            // Отступы по ГОСТ 21.501-93 (как на образце):
-            // - Первая размерная линия (шаг осей): 8.5 мм от контура здания
-            // - Вторая размерная линия (общий размер между крайними осями): 15.0 мм от контура здания
-            // - Положение кружков осей: 21.0 мм от контура здания (снизу для цифр, слева для букв)
-            // - Короткий выступ осей сверху и справа (без кружков): 3.0 мм за контур здания
-            double yDimStep = bMinY - (8.5 * scaleFt);
-            double yDimTotal = bMinY - (15.0 * scaleFt);
-            double targetBottomY = bMinY - (21.0 * scaleFt);
-            double targetTopY = bMaxY + (3.0 * scaleFt);
+            // Отступы по ГОСТ 21.501-93 (свободное размещение без наложений):
+            // - Первая размерная линия (шаг осей): 12.0 мм от контура здания
+            // - Вторая размерная линия (общий размер между крайними осями): 22.0 мм от контура здания (шаг 10 мм!)
+            // - Положение кружков осей: 32.0 мм от контура здания (шаг 10 мм до кружков Ø8 мм!)
+            // - Короткий выступ осей сверху и справа (без кружков): 4.0 мм за контур здания
+            double yDimStep = bMinY - (12.0 * scaleFt);
+            double yDimTotal = bMinY - (22.0 * scaleFt);
+            double targetBottomY = bMinY - (32.0 * scaleFt);
+            double targetTopY = bMaxY + (4.0 * scaleFt);
 
-            double xDimStep = bMinX - (8.5 * scaleFt);
-            double xDimTotal = bMinX - (15.0 * scaleFt);
-            double targetLeftX = bMinX - (21.0 * scaleFt);
-            double targetRightX = bMaxX + (3.0 * scaleFt);
+            double xDimStep = bMinX - (12.0 * scaleFt);
+            double xDimTotal = bMinX - (22.0 * scaleFt);
+            double targetLeftX = bMinX - (32.0 * scaleFt);
+            double targetRightX = bMaxX + (4.0 * scaleFt);
 
             // 4. Выравниваем 2D-концы вертикальных (цифровых) осей и включаем кружки ТОЛЬКО снизу
             foreach (GridCandidate vc in activeVert)
@@ -740,7 +741,7 @@ namespace RevitViewPlacer
                         {
                             double midX = (x + xNext) * 0.5;
                             CreatePlanDimText(doc, planView,
-                                new XYZ(midX, yDimStep + (2.8 * scaleFt), z),
+                                new XYZ(midX, yDimStep + (1.2 * scaleFt), z),
                                 FormatMillimetersGost(stepMm),
                                 fontDimId,
                                 rotationRad: 0.0);
@@ -764,7 +765,7 @@ namespace RevitViewPlacer
                         new XYZ(xLast + tickHalf, yDimTotal + tickHalf, z));
 
                     CreatePlanDimText(doc, planView,
-                        new XYZ((xFirst + xLast) * 0.5, yDimTotal + (2.8 * scaleFt), z),
+                        new XYZ((xFirst + xLast) * 0.5, yDimTotal + (1.2 * scaleFt), z),
                         FormatMillimetersGost(totalWidthMm),
                         fontDimId,
                         rotationRad: 0.0);
@@ -797,7 +798,7 @@ namespace RevitViewPlacer
                         {
                             double midY = (y + yNext) * 0.5;
                             CreatePlanDimText(doc, planView,
-                                new XYZ(xDimStep - (2.8 * scaleFt), midY, z),
+                                new XYZ(xDimStep - (1.2 * scaleFt), midY, z),
                                 FormatMillimetersGost(stepMm),
                                 fontDimId,
                                 rotationRad: Math.PI / 2.0);
@@ -821,7 +822,7 @@ namespace RevitViewPlacer
                         new XYZ(xDimTotal + tickHalf, yLast + tickHalf, z));
 
                     CreatePlanDimText(doc, planView,
-                        new XYZ(xDimTotal - (2.8 * scaleFt), (yFirst + yLast) * 0.5, z),
+                        new XYZ(xDimTotal - (1.2 * scaleFt), (yFirst + yLast) * 0.5, z),
                         FormatMillimetersGost(totalLenMm),
                         fontDimId,
                         rotationRad: Math.PI / 2.0);
@@ -845,12 +846,12 @@ namespace RevitViewPlacer
                 Transform t = curCrop.Transform;
                 Transform inv = t.Inverse;
 
-                // Снизу и слева оставляем 30 мм на бумаге под две размерные линии и кружки осей Ø8 мм,
-                // сверху и справа — аккуратный отступ 7 мм
-                double leftMarginFt = 30.0 * scaleFt;
-                double bottomMarginFt = 30.0 * scaleFt;
-                double rightMarginFt = 7.0 * scaleFt;
-                double topMarginFt = 7.0 * scaleFt;
+                // Снизу и слева запас 42 мм под две размерные линии и кружки осей Ø8 мм,
+                // сверху и справа — отступ не менее 15 мм
+                double leftMarginFt = 42.0 * scaleFt;
+                double bottomMarginFt = 42.0 * scaleFt;
+                double rightMarginFt = 15.0 * scaleFt;
+                double topMarginFt = 15.0 * scaleFt;
 
                 XYZ pMinWorld = new XYZ(bMinX - leftMarginFt, bMinY - bottomMarginFt, 0.0);
                 XYZ pMaxWorld = new XYZ(bMaxX + rightMarginFt, bMaxY + topMarginFt, 0.0);
@@ -858,29 +859,25 @@ namespace RevitViewPlacer
                 XYZ localA = inv.OfPoint(pMinWorld);
                 XYZ localB = inv.OfPoint(pMaxWorld);
 
-                double lMinX = Math.Min(localA.X, localB.X);
-                double lMaxX = Math.Max(localA.X, localB.X);
-                double lMinY = Math.Min(localA.Y, localB.Y);
-                double lMaxY = Math.Max(localA.Y, localB.Y);
+                double reqMinX = Math.Min(localA.X, localB.X);
+                double reqMaxX = Math.Max(localA.X, localB.X);
+                double reqMinY = Math.Min(localA.Y, localB.Y);
+                double reqMaxY = Math.Max(localA.Y, localB.Y);
 
-                if (lMaxX - lMinX > 1.0 && lMaxY - lMinY > 1.0)
-                {
-                    planView.CropBox = new BoundingBoxXYZ
-                    {
-                        Transform = t,
-                        Min = new XYZ(lMinX, lMinY, curCrop.Min.Z),
-                        Max = new XYZ(lMaxX, lMaxY, curCrop.Max.Z)
-                    };
-                    planView.CropBoxActive = true;
-                    planView.CropBoxVisible = false;
-                }
+                // ВАЖНО: НИКОГДА НЕ СЖИМАТЬ существующий угол обзора / CropBox пользователя!
+                // Если у плана уже была настроена область подрезки или в ней есть другие элементы (входные группы, благоустройство),
+                // мы только РАСШИРЯЕМ её (Union), предотвращая срезание обзора!
+                double finalMinX = Math.Min(curCrop.Min.X, reqMinX);
+                double finalMaxX = Math.Max(curCrop.Max.X, reqMaxX);
+                double finalMinY = Math.Min(curCrop.Min.Y, reqMinY);
+                double finalMaxY = Math.Max(curCrop.Max.Y, reqMaxY);
 
-                // Отключаем аннотационную подрезку на планах, чтобы кружки осей гарантированно отображались
-                Parameter? annoCrop = planView.get_Parameter(BuiltInParameter.VIEWER_ANNOTATION_CROP_ACTIVE);
-                if (annoCrop is { IsReadOnly: false })
+                planView.CropBox = new BoundingBoxXYZ
                 {
-                    annoCrop.Set(0);
-                }
+                    Transform = t,
+                    Min = new XYZ(finalMinX, finalMinY, curCrop.Min.Z),
+                    Max = new XYZ(finalMaxX, finalMaxY, curCrop.Max.Z)
+                };
             }
             catch { }
         }
@@ -1319,25 +1316,79 @@ namespace RevitViewPlacer
             };
         }
 
-        private static void CleanPreviousPlanAxisDimensions(Document doc, ViewPlan planView)
+        public static void CleanPreviousPlanAxisDimensions(Document doc, ViewPlan planView)
         {
             try
             {
-                List<ElementId> oldIds = new FilteredElementCollector(doc, planView.Id)
-                    .WhereElementIsNotElementType()
-                    .Where(e => e is DetailCurve or TextNote)
-                    .Where(e =>
-                    {
-                        Parameter? p = e.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS);
-                        string? val = p?.AsString();
-                        return val == GostAxisDimTag;
-                    })
-                    .Select(e => e.Id)
+                List<ElementId> toDelete = [];
+
+                // 1. Текстовые блоки размеров (ГОСТ_РазмерОсей_2.5мм или числовые значения шагов и габаритов)
+                var notes = new FilteredElementCollector(doc, planView.Id)
+                    .OfClass(typeof(TextNote))
+                    .Cast<TextNote>()
                     .ToList();
 
-                if (oldIds.Count > 0)
+                foreach (TextNote note in notes)
                 {
-                    doc.Delete(oldIds);
+                    TextNoteType? tType = doc.GetElement(note.GetTypeId()) as TextNoteType;
+                    string typeName = tType?.Name ?? string.Empty;
+                    string text = note.Text?.Trim() ?? string.Empty;
+
+                    bool isGostDimNote =
+                        typeName.Equals("ГОСТ_РазмерОсей_2.5мм", StringComparison.OrdinalIgnoreCase) ||
+                        typeName.StartsWith("АР_ГОСТ_", StringComparison.OrdinalIgnoreCase) ||
+                        typeName.Contains("Размер", StringComparison.OrdinalIgnoreCase) ||
+                        Regex.IsMatch(text, @"^\d{3,6}$"); // Например 1000, 2000, 4500, 6000, 30750
+
+                    if (isGostDimNote)
+                    {
+                        toDelete.Add(note.Id);
+                    }
+                }
+
+                // 2. 2D-линии детализации (цепочки размеров осей и 45° засечки)
+                var curves = new FilteredElementCollector(doc, planView.Id)
+                    .OfClass(typeof(CurveElement))
+                    .Cast<CurveElement>()
+                    .ToList();
+
+                foreach (CurveElement ce in curves)
+                {
+                    string styleName = ce.LineStyle?.Name ?? string.Empty;
+                    if (styleName.StartsWith("АР_ГОСТ_", StringComparison.OrdinalIgnoreCase))
+                    {
+                        toDelete.Add(ce.Id);
+                        continue;
+                    }
+
+                    if (ce is DetailCurve dc && dc.GeometryCurve is Line line)
+                    {
+                        double lenMm = line.Length / MmToFeet;
+                        XYZ dir = line.Direction;
+                        bool is45Deg = Math.Abs(Math.Abs(dir.X) - Math.Sqrt(0.5)) < 0.08 &&
+                                       Math.Abs(Math.Abs(dir.Y) - Math.Sqrt(0.5)) < 0.08;
+                        bool isHoriz = Math.Abs(dir.Y) < 1e-3;
+                        bool isVert = Math.Abs(dir.X) < 1e-3;
+
+                        // Засечки под 45 градусов
+                        if (is45Deg && lenMm < 2000.0)
+                        {
+                            toDelete.Add(ce.Id);
+                        }
+                        // Сами горизонтальные и вертикальные размерные линии
+                        else if ((isHoriz || isVert) && lenMm < 60000.0 &&
+                                 (styleName.Contains("Тонк", StringComparison.OrdinalIgnoreCase) ||
+                                  styleName.Contains("Thin", StringComparison.OrdinalIgnoreCase) ||
+                                  string.IsNullOrEmpty(styleName)))
+                        {
+                            toDelete.Add(ce.Id);
+                        }
+                    }
+                }
+
+                if (toDelete.Count > 0)
+                {
+                    doc.Delete(toDelete);
                 }
             }
             catch { }
@@ -1349,11 +1400,12 @@ namespace RevitViewPlacer
             try
             {
                 DetailCurve dc = doc.Create.NewDetailCurve(planView, Line.CreateBound(p1, p2));
-                Parameter? p = dc.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS);
-                if (p is { IsReadOnly: false })
+                GraphicsStyle? style = ViewGostStyler.GetOrCreateGostLineStyle(doc, ViewGostStyler.GostLineSubcategoryName, 0, 0, 0, 1);
+                if (style != null)
                 {
-                    p.Set(GostAxisDimTag);
+                    try { dc.LineStyle = style; } catch { }
                 }
+                ViewGostStyler.TagGostElement(dc, GostAxisDimTag);
             }
             catch { }
         }
@@ -1376,11 +1428,7 @@ namespace RevitViewPlacer
                     Rotation = rotationRad
                 };
                 TextNote note = TextNote.Create(doc, planView.Id, pos, text, opts);
-                Parameter? p = note.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS);
-                if (p is { IsReadOnly: false })
-                {
-                    p.Set(GostAxisDimTag);
-                }
+                ViewGostStyler.TagGostElement(note, GostAxisDimTag);
             }
             catch { }
         }
