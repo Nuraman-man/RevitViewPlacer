@@ -430,7 +430,7 @@ namespace RevitViewPlacer
 
             // 5.2. Настраиваем отображение на плане генплана (ПОСЛЕ создания всех зон):
             // скрываем внутренние стены, помещения и двери, накладываем сверху чистый белый силуэт здания с черным контуром по ГОСТ
-            ConfigureSitePlanViewDisplay(doc, sitePlanView, buildingLoop, baseZ, materials.WhiteStripeMaterialId);
+            ConfigureSitePlanViewDisplay(doc, sitePlanView, buildingLoop, baseZ, materials.WhiteStripeMaterialId, editorConfig);
 
             string shapeDesc = effectiveShape switch
             {
@@ -725,6 +725,8 @@ namespace RevitViewPlacer
             {
                 explicationData = BuildRestaurantSiteByAnalysis(
                     doc,
+                    level,
+                    sitePlanView,
                     buildingBox,
                     baseZ,
                     buildingLoop,
@@ -760,6 +762,8 @@ namespace RevitViewPlacer
             double sMaxY = sPts.Max(p => p.Y);
 
             ElementId siteCatId = new ElementId(BuiltInCategory.OST_Site);
+            bool hasRoad = editorConfig?.HasPerimeterRoad ?? true;
+            bool hasBlind = editorConfig?.HasPerimeterBlindArea ?? true;
 
             // 1. 3D-основание участка (газон / озеленение толщиной 250 мм, верх на -100 мм)
             Create3DExtrusionDirectShape(
@@ -771,60 +775,65 @@ namespace RevitViewPlacer
                 "ГП_3D: Газон и озеленение территории (+15000 мм)",
                 "ГП-ГАЗ");
 
-            // 2. 3D-дорожное полотно (кольцевой проезд вокруг здания, верх на -250 мм, толщина 200 мм)
-            CurveLoop roadOutZ = ShiftLoopZ(roadLoop, baseZ - (450.0 * MmToFeet));
-            CurveLoop roadInZ = ShiftLoopZ(blindAreaLoop, baseZ - (450.0 * MmToFeet));
-            roadInZ.Flip();
+            // 2. 3D-дорожное полотно и внешний бордюр (если кольцевой проезд включен)
+            if (hasRoad)
+            {
+                CurveLoop roadOutZ = ShiftLoopZ(roadLoop, baseZ - (450.0 * MmToFeet));
+                CurveLoop roadInZ = ShiftLoopZ(hasBlind ? blindAreaLoop : buildingLoop, baseZ - (450.0 * MmToFeet));
+                roadInZ.Flip();
 
-            Create3DExtrusionDirectShape(
-                doc,
-                siteCatId,
-                [roadOutZ, roadInZ],
-                heightFt: 200.0 * MmToFeet,
-                materials.AsphaltMaterialId,
-                "ГП_3D: Кольцевой проезд и автодорога — асфальт (+6000 мм)",
-                "ГП-ДОР");
+                Create3DExtrusionDirectShape(
+                    doc,
+                    siteCatId,
+                    [roadOutZ, roadInZ],
+                    heightFt: 200.0 * MmToFeet,
+                    materials.AsphaltMaterialId,
+                    "ГП_3D: Кольцевой проезд и автодорога — асфальт (+6000 мм)",
+                    "ГП-ДОР");
 
-            // 3. 3D-отмостка и тротуар вокруг здания (плитка, верх на -100 мм, толщина 200 мм)
-            CurveLoop blindOutZ = ShiftLoopZ(curbInnerLoop, baseZ - (300.0 * MmToFeet));
-            CurveLoop blindInZ = ShiftLoopZ(buildingLoop, baseZ - (300.0 * MmToFeet));
-            blindInZ.Flip();
+                CurveLoop outerCurbOut = ShiftLoopZ(roadOuterCurbLoop, baseZ - (400.0 * MmToFeet));
+                CurveLoop outerCurbIn = ShiftLoopZ(roadLoop, baseZ - (400.0 * MmToFeet));
+                outerCurbIn.Flip();
 
-            Create3DExtrusionDirectShape(
-                doc,
-                siteCatId,
-                [blindOutZ, blindInZ],
-                heightFt: 200.0 * MmToFeet,
-                materials.PavingTileMaterialId,
-                "ГП_3D: Отмостка и тротуары — тротуарная плитка (+1500 мм)",
-                "ГП-ТРОТ");
+                Create3DExtrusionDirectShape(
+                    doc,
+                    siteCatId,
+                    [outerCurbOut, outerCurbIn],
+                    heightFt: 300.0 * MmToFeet,
+                    materials.CurbConcreteMaterialId,
+                    "ГП_3D: Бордюрный камень БР 100.30.15 (внешний)",
+                    "ГП-БОРД-2");
+            }
 
-            // 4. 3D-бордюрный камень (внутренний тротуара и внешний дороги, верх на -100 мм, высота 300 мм)
-            CurveLoop innerCurbOut = ShiftLoopZ(blindAreaLoop, baseZ - (400.0 * MmToFeet));
-            CurveLoop innerCurbIn = ShiftLoopZ(curbInnerLoop, baseZ - (400.0 * MmToFeet));
-            innerCurbIn.Flip();
+            // 3. 3D-отмостка и внутренний бордюр (если отмостка включена)
+            if (hasBlind)
+            {
+                CurveLoop blindOutZ = ShiftLoopZ(curbInnerLoop, baseZ - (300.0 * MmToFeet));
+                CurveLoop blindInZ = ShiftLoopZ(buildingLoop, baseZ - (300.0 * MmToFeet));
+                blindInZ.Flip();
 
-            Create3DExtrusionDirectShape(
-                doc,
-                siteCatId,
-                [innerCurbOut, innerCurbIn],
-                heightFt: 300.0 * MmToFeet,
-                materials.CurbConcreteMaterialId,
-                "ГП_3D: Бордюрный камень БР 100.30.15 (внутренний)",
-                "ГП-БОРД-1");
+                Create3DExtrusionDirectShape(
+                    doc,
+                    siteCatId,
+                    [blindOutZ, blindInZ],
+                    heightFt: 200.0 * MmToFeet,
+                    materials.PavingTileMaterialId,
+                    "ГП_3D: Отмостка и тротуары — тротуарная плитка (+1500 мм)",
+                    "ГП-ТРОТ");
 
-            CurveLoop outerCurbOut = ShiftLoopZ(roadOuterCurbLoop, baseZ - (400.0 * MmToFeet));
-            CurveLoop outerCurbIn = ShiftLoopZ(roadLoop, baseZ - (400.0 * MmToFeet));
-            outerCurbIn.Flip();
+                CurveLoop innerCurbOut = ShiftLoopZ(blindAreaLoop, baseZ - (400.0 * MmToFeet));
+                CurveLoop innerCurbIn = ShiftLoopZ(curbInnerLoop, baseZ - (400.0 * MmToFeet));
+                innerCurbIn.Flip();
 
-            Create3DExtrusionDirectShape(
-                doc,
-                siteCatId,
-                [outerCurbOut, outerCurbIn],
-                heightFt: 300.0 * MmToFeet,
-                materials.CurbConcreteMaterialId,
-                "ГП_3D: Бордюрный камень БР 100.30.15 (внешний)",
-                "ГП-БОРД-2");
+                Create3DExtrusionDirectShape(
+                    doc,
+                    siteCatId,
+                    [innerCurbOut, innerCurbIn],
+                    heightFt: 300.0 * MmToFeet,
+                    materials.CurbConcreteMaterialId,
+                    "ГП_3D: Бордюрный камень БР 100.30.15 (внутренний)",
+                    "ГП-БОРД-1");
+            }
 
             // 5. Ветвление генерации по выбранному процедурному стилю благоустройства
             int parkingSpotsCount = effectiveStyle switch
@@ -919,6 +928,20 @@ namespace RevitViewPlacer
                 materials,
                 rng,
                 editorConfig);
+
+            // 6. Заменяем упрощенные DirectShape-деревья и прямоугольный забор на реальные .rfa семейства растений и контурное ограждение
+            ApplySmartTreesAndFenceForNonRestaurant(
+                doc,
+                level,
+                sitePlanView,
+                buildingBox,
+                siteBoundaryLoop,
+                baseZ,
+                hasBlind,
+                hasRoad,
+                materials,
+                editorConfig,
+                ref createdTreesCount);
 
             return parkingSpotsCount;
         }
@@ -2072,7 +2095,7 @@ namespace RevitViewPlacer
         {
             List<ElementId> oldIds = new FilteredElementCollector(doc)
                 .WhereElementIsNotElementType()
-                .Where(e => e is DirectShape or Toposolid or Floor)
+                .Where(e => e is DirectShape or Toposolid or Floor or FamilyInstance)
                 .Where(e =>
                 {
                     string? comment = e.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)?.AsString();
@@ -2327,7 +2350,7 @@ namespace RevitViewPlacer
 
             List<Element> siteElements = new FilteredElementCollector(doc)
                 .WhereElementIsNotElementType()
-                .Where(e => e is DirectShape or Floor or Toposolid)
+                .Where(e => e is DirectShape or Floor or Toposolid or FamilyInstance)
                 .ToList();
 
             Color buildingFill = config?.BuildingColor ?? new Color(255, 255, 255);
@@ -2360,7 +2383,9 @@ namespace RevitViewPlacer
                     "ГП-КРАСНАЯ" => (new Color(220, 38, 38), materials.RedBoundaryMaterialId),
                     "ГП-БОРД" or "ГП-БОРД-1" or "ГП-БОРД-2" => (curbFill, materials.CurbConcreteMaterialId),
                     "ГП-РАЗМ" => (new Color(252, 252, 252), materials.WhiteStripeMaterialId),
+                    "ГП-ЗАБОР" => (new Color(65, 72, 82), materials.MetalDarkMaterialId),
                     "ГП-ДЕРЕВЬЯ" => (new Color(60, 140, 50), materials.TreeFoliageMaterialId),
+                    "ГП-КУСТ" => (new Color(98, 182, 72), materials.ShrubFoliageMaterialId),
                     _ => (null, ElementId.InvalidElementId)
                 };
 
@@ -2749,9 +2774,13 @@ namespace RevitViewPlacer
             ViewPlan view,
             CurveLoop buildingLoop,
             double baseZ = 0.0,
-            ElementId? whiteMatId = null)
+            ElementId? whiteMatId = null,
+            SitePlanEditorConfig? editorConfig = null)
         {
-            // 1. Скрываем все внутренние и кровельные категории здания (стены, помещения, двери, окна, полы, крыши, лестницы, мебель и т.д.):
+            bool hideInternals = editorConfig?.HideInternalWallsAndRooms ?? true;
+            bool whiteFootprint = editorConfig?.WhiteBuildingFootprintOnly ?? true;
+
+            // 1. Управляем видимостью внутренних категорий здания (по ГОСТ скрываем, но если пользователь снял галочку в редакторе — показываем):
             BuiltInCategory[] catsToHide =
             [
                 BuiltInCategory.OST_Walls,
@@ -2794,43 +2823,46 @@ namespace RevitViewPlacer
                     ElementId catId = new ElementId(cat);
                     if (view.CanCategoryBeHidden(catId))
                     {
-                        view.SetCategoryHidden(catId, true);
+                        view.SetCategoryHidden(catId, hideInternals);
                     }
                 }
                 catch { }
             }
 
-            // 2. Создаем 3D белую плашку контура здания на отметке -65 мм (выше газона и площадок, чтобы в плане ГП-1 контур был 100% белым),
-            // и скрываем её на 3D-видах, чтобы в 3D отображалось само здание:
-            try
+            if (whiteFootprint)
             {
-                CurveLoop whiteCapLoop = ShiftLoopZ(buildingLoop, baseZ - (65.0 * MmToFeet));
-                Solid whiteCapSolid = GeometryCreationUtilities.CreateExtrusionGeometry(
-                    [whiteCapLoop],
-                    XYZ.BasisZ,
-                    15.0 * MmToFeet,
-                    new SolidOptions(whiteMatId ?? ElementId.InvalidElementId, ElementId.InvalidElementId));
-
-                DirectShape dsWhite = DirectShape.CreateElement(doc, new ElementId(BuiltInCategory.OST_Site));
-                dsWhite.SetShape([whiteCapSolid]);
-                SetZoneMetadata(dsWhite, "ГП_2D: Белый контур здания по ГОСТ 21.508", "ГП-ЗДАНИЕ-БЕЛЫЙ");
-
-                foreach (View3D v3d in new FilteredElementCollector(doc).OfClass(typeof(View3D)).Cast<View3D>().Where(v => !v.IsTemplate))
-                {
-                    try { v3d.HideElements([dsWhite.Id]); } catch { }
-                }
-            }
-            catch { }
-
-            // 3. Дополнительно создаем маскирующую белую заливку контура здания (Masking Solid White FilledRegion):
-            ElementId whiteRegionTypeId = GetOrCreateWhiteBuildingRegionType(doc);
-            if (whiteRegionTypeId != ElementId.InvalidElementId)
-            {
+                // 2. Создаем 3D белую плашку контура здания на отметке -65 мм (выше газона и площадок, чтобы в плане ГП-1 контур был 100% белым),
+                // и скрываем её на 3D-видах, чтобы в 3D отображалось само здание:
                 try
                 {
-                    FilledRegion.Create(doc, whiteRegionTypeId, view.Id, [buildingLoop]);
+                    CurveLoop whiteCapLoop = ShiftLoopZ(buildingLoop, baseZ - (65.0 * MmToFeet));
+                    Solid whiteCapSolid = GeometryCreationUtilities.CreateExtrusionGeometry(
+                        [whiteCapLoop],
+                        XYZ.BasisZ,
+                        15.0 * MmToFeet,
+                        new SolidOptions(whiteMatId ?? ElementId.InvalidElementId, ElementId.InvalidElementId));
+
+                    DirectShape dsWhite = DirectShape.CreateElement(doc, new ElementId(BuiltInCategory.OST_Site));
+                    dsWhite.SetShape([whiteCapSolid]);
+                    SetZoneMetadata(dsWhite, "ГП_2D: Белый контур здания по ГОСТ 21.508", "ГП-ЗДАНИЕ-БЕЛЫЙ");
+
+                    foreach (View3D v3d in new FilteredElementCollector(doc).OfClass(typeof(View3D)).Cast<View3D>().Where(v => !v.IsTemplate))
+                    {
+                        try { v3d.HideElements([dsWhite.Id]); } catch { }
+                    }
                 }
                 catch { }
+
+                // 3. Дополнительно создаем маскирующую белую заливку контура здания (Masking Solid White FilledRegion):
+                ElementId whiteRegionTypeId = GetOrCreateWhiteBuildingRegionType(doc);
+                if (whiteRegionTypeId != ElementId.InvalidElementId)
+                {
+                    try
+                    {
+                        FilledRegion.Create(doc, whiteRegionTypeId, view.Id, [buildingLoop]);
+                    }
+                    catch { }
+                }
             }
 
             // 4. Обводим контур здания четкой черной контурной линией 0.7 мм по ГОСТ 21.508:

@@ -61,11 +61,15 @@ namespace RevitViewPlacer
         public bool IncludeStaffParking { get; init; } = true;
         public bool IncludePerimeterFence { get; init; } = true;
         public bool IncludePerimeterTrees { get; init; } = true;
+        public int TreeDensityLevel { get; init; } = 1;
+        public List<SiteTreeItem> Trees { get; init; } = [];
 
         public static EditorHistoryState CreateSnapshot(
             List<Point2D> boundary,
             List<SiteZonePolygon> asphalt,
             List<SiteZonePolygon> paving,
+            List<SiteTreeItem> trees,
+            int treeDensity = 1,
             bool incTerrace = true,
             bool incPlaza = true,
             bool incGuest = true,
@@ -82,6 +86,8 @@ namespace RevitViewPlacer
                 BoundaryPoints = boundary.Select(p => new Point2D(p.X, p.Y)).ToList(),
                 AsphaltZones = asphalt.Select(CloneZone).ToList(),
                 PavingZones = paving.Select(CloneZone).ToList(),
+                Trees = trees.Select(t => t.Clone()).ToList(),
+                TreeDensityLevel = treeDensity,
                 IncludeTerrace = incTerrace,
                 IncludeFountainPlaza = incPlaza,
                 IncludeGuestParking = incGuest,
@@ -134,6 +140,9 @@ namespace RevitViewPlacer
         public bool IncludeStaffParking { get; set; } = true;     // 🚙 Служебная автостоянка персонала
         public bool IncludePerimeterFence { get; set; } = true;   // 🧱 Ограждение территории (забор)
         public bool IncludePerimeterTrees { get; set; } = true;   // 🌳 Озеленение и деревья по периметру
+        public bool UseCustomTreeList { get; set; } = true;
+        public int TreeDensityLevel { get; set; } = 1;
+        public List<SiteTreeItem> Trees { get; set; } = [];
 
         // Цвета слоев
         public RevitColor BuildingColor { get; set; } = new RevitColor(255, 255, 255);
@@ -166,7 +175,9 @@ namespace RevitViewPlacer
         Select,
         DrawBoundary,
         DrawAsphalt,
-        DrawPaving
+        DrawPaving,
+        PlantTree,
+        EraseTree
     }
 
     /// <summary>
@@ -186,6 +197,9 @@ namespace RevitViewPlacer
         private List<Point2D> _boundaryPoints = [];
         private readonly List<SiteZonePolygon> _asphaltZones = [];
         private readonly List<SiteZonePolygon> _pavingZones = [];
+        private List<SiteTreeItem> _trees = [];
+        private int _draggingTreeIndex = -1;
+        private bool _isErasingTreesDrag = false;
 
         // Стек истории изменений для Ctrl+Z и Ctrl+Y
         private readonly Stack<EditorHistoryState> _undoStack = new();
@@ -265,8 +279,13 @@ namespace RevitViewPlacer
         private readonly Button _btnToolBoundary;
         private readonly Button _btnToolAsphalt;
         private readonly Button _btnToolPaving;
+        private readonly Button _btnToolPlantTree;
+        private readonly Button _btnToolEraseTree;
         private readonly Button _btnUndo;
         private readonly Button _btnRedo;
+        private readonly ComboBox _cbTreeDensity;
+        private readonly ComboBox _cbPlantBrushKind;
+        private readonly TextBlock _txtTreeStats;
 
         public SitePlanEditorConfig? ResultConfig { get; private set; }
         public GostStampData? UpdatedGostStamp { get; private set; }
@@ -316,14 +335,7 @@ namespace RevitViewPlacer
                 _buildingAreaM2 = _buildingWidthM * _buildingLengthM;
             }
 
-            // Создаем начальные типовые зоны по умолчанию (вокруг здания)
-            InitDefaultZones();
-
-            // Автоматически рассчитываем начальный масштаб зума под габариты здания и участка
-            double maxDim = Math.Max(_buildingWidthM, _buildingLengthM);
-            _zoomPxPerM = Math.Clamp(500.0 / (maxDim * 3.0), 3.0, 15.0);
-
-            // Инициализация чекбоксов функциональных зон генплана
+            // Инициализация чекбоксов функциональных зон генплана (ДО InitDefaultZones, чтобы озеленение сразу учитывало активные площадки)
             _chkTerrace = CreateZoneCheckBox("☕ Летняя веранда / открытая терраса (со столиками)", true, "Включить/выключить открытую террасу ресторана (№ 2)");
             _chkFountainPlaza = CreateZoneCheckBox("⛲ Входной сквер с фонтаном и скамейками", true, "Включить/выключить парадный входной сквер (№ 3)");
             _chkGuestParking = CreateZoneCheckBox("🅿️ Гостевая автостоянка для посетителей", true, "Включить/выключить открытую автостоянку (№ 4)");
@@ -333,7 +345,45 @@ namespace RevitViewPlacer
             _chkUtilityBlock = CreateZoneCheckBox("⚡ Инженерный блок (ТП / хладоцентр)", true, "Включить/выключить блок ТП и хладоцентра (№ 8)");
             _chkStaffParking = CreateZoneCheckBox("🚙 Служебная автостоянка персонала", true, "Включить/выключить служебную парковку (№ 9)");
             _chkPerimeterFence = CreateZoneCheckBox("🧱 Ограждение территории (забор 1.8 м)", true, "Включить/выключить 3D-ограждение по границе");
-            _chkPerimeterTrees = CreateZoneCheckBox("🌳 Озеленение и деревья по периметру", true, "Включить/выключить 3D-деревья по периметру");
+            _chkPerimeterTrees = CreateZoneCheckBox("🌳 Озеленение территории (деревья и кустарники .rfa)", true, "Включить/выключить 3D-деревья и кустарники на генплане");
+
+            _cbTreeDensity = CreateStyledComboBox(
+            [
+                "Умеренно (Аллея по периметру)",
+                "Стандарт ГОСТ (Аллея + бульвар + группы)",
+                "Пышный эко-парк (Плотная посадка)"
+            ], 1);
+            _cbTreeDensity.SelectionChanged += (_, _) =>
+            {
+                if (_isRestoringState) return;
+                PushUndoState();
+                RegenerateSmartTrees();
+                RedrawCanvas();
+            };
+
+            _cbPlantBrushKind = CreateStyledComboBox(
+            [
+                "🌳 Лиственное дерево (крупное)",
+                "🌿 Парковое дерево (среднее)",
+                "🌲 Хвойная сосна / ель",
+                "🌺 Декоративный кустарник"
+            ], 0);
+
+            _txtTreeStats = new TextBlock
+            {
+                Text = "Деревьев: 0 | Хвойных: 0 | Кустов: 0",
+                FontSize = 11.0,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(21, 128, 61)),
+                Margin = new Thickness(0, 4, 0, 4)
+            };
+
+            // Создаем начальные типовые зоны и расстановку деревьев по умолчанию
+            InitDefaultZones();
+
+            // Автоматически рассчитываем начальный масштаб зума под габариты здания и участка
+            double maxDim = Math.Max(_buildingWidthM, _buildingLengthM);
+            _zoomPxPerM = Math.Clamp(500.0 / (maxDim * 3.0), 3.0, 15.0);
 
             // =====================================================================
             // ВЕРСТКА ОКНА (Grid: Левая часть — Холст в окошке, Правая часть — Настройки)
@@ -356,34 +406,50 @@ namespace RevitViewPlacer
                 Margin = new Thickness(10, 10, 10, 6)
             };
 
-            _btnToolSelect = CreateToolButton("🖱️ Двигать вершины / Панорама", EditorTool.Select);
-            _btnToolBoundary = CreateToolButton("🟥 Нарисовать контур участка", EditorTool.DrawBoundary);
-            _btnToolAsphalt = CreateToolButton("⬛ Отрисовать асфальтированную зону", EditorTool.DrawAsphalt);
-            _btnToolPaving = CreateToolButton("🟨 Отрисовать тротуар / плитку", EditorTool.DrawPaving);
+            _btnToolSelect = CreateToolButton("🖱️ Навигация / Двигать", EditorTool.Select);
+            _btnToolBoundary = CreateToolButton("🟥 Контур участка", EditorTool.DrawBoundary);
+            _btnToolAsphalt = CreateToolButton("⬛ Асфальт", EditorTool.DrawAsphalt);
+            _btnToolPaving = CreateToolButton("🟨 Тротуар / плитка", EditorTool.DrawPaving);
+            _btnToolPlantTree = CreateToolButton("🌲 Посадить дерево", EditorTool.PlantTree);
+            _btnToolEraseTree = CreateToolButton("✂️ Убрать дерево", EditorTool.EraseTree);
 
             toolbar.Children.Add(_btnToolSelect);
             toolbar.Children.Add(_btnToolBoundary);
             toolbar.Children.Add(_btnToolAsphalt);
             toolbar.Children.Add(_btnToolPaving);
+            toolbar.Children.Add(_btnToolPlantTree);
+            toolbar.Children.Add(_btnToolEraseTree);
 
             // Кнопки быстрой отмены и повтора (Ctrl+Z / Ctrl+Y)
             _btnUndo = CreateSmallActionButton("↩️ Отменить (Ctrl+Z)", (_, _) => Undo());
             _btnRedo = CreateSmallActionButton("↪️ Повторить (Ctrl+Y)", (_, _) => Redo());
-            _btnUndo.ToolTip = "Отменить последнее действие или удаленную точку контура (Ctrl+Z)";
-            _btnRedo.ToolTip = "Повторить ранее отмененное действие (Ctrl+Y)";
+            _btnUndo.ToolTip = "Отменить последнее действие (Ctrl+Z)";
+            _btnRedo.ToolTip = "Повторить отмененное действие (Ctrl+Y)";
             toolbar.Children.Add(_btnUndo);
             toolbar.Children.Add(_btnRedo);
 
-            // Быстрые шаблоны
-            Button btnToggleTerrace = CreateSmallActionButton("☕ Веранда: ВКЛ/ВЫКЛ", (_, _) =>
+            // Быстрые шаблоны и управление деревьями
+            Button btnScatterTrees = CreateSmallActionButton("🎲 Пересадить красиво", (_, _) =>
             {
-                _chkTerrace.IsChecked = !(_chkTerrace.IsChecked == true);
+                PushUndoState();
+                _chkPerimeterTrees.IsChecked = true;
+                RegenerateSmartTrees();
+                RedrawCanvas();
             });
-            btnToggleTerrace.ToolTip = "Быстро переключить наличие открытой летней веранды (№ 2)";
-            toolbar.Children.Add(btnToggleTerrace);
+            btnScatterTrees.ToolTip = "Красиво раскидать деревья, сосны и кустарники по свободным газонам участка";
+            toolbar.Children.Add(btnScatterTrees);
+
+            Button btnClearTrees = CreateSmallActionButton("🧹 Убрать все деревья", (_, _) =>
+            {
+                PushUndoState();
+                _trees.Clear();
+                RedrawCanvas();
+            });
+            btnClearTrees.ToolTip = "Удалить все деревья и кустарники с генплана";
+            toolbar.Children.Add(btnClearTrees);
 
             Button btnAddDriveway = CreateSmallActionButton("➕ Круговой проезд (6 м)", (_, _) => { PushUndoState(); AddDefaultCircularDriveway(); });
-            Button btnAddParking = CreateSmallActionButton("🅿️ Парковка спереди", (_, _) => { PushUndoState(); AddFrontParkingZone(); });
+            Button btnAddParking = CreateSmallActionButton("🅿️ Доп. парковка", (_, _) => { PushUndoState(); AddFrontParkingZone(); });
             Button btnRectBoundary = CreateSmallActionButton("📐 Прямоугольный контур", (_, _) => { PushUndoState(); SetRectangularBoundary(); });
             Button btnResetZones = CreateSmallActionButton("🔄 Сброс к стандарту", (_, _) => { PushUndoState(); InitDefaultZones(); RedrawCanvas(); });
             Button btnClearZones = CreateSmallActionButton("🗑️ Очистить асфальт/плитку", (_, _) => { PushUndoState(); _asphaltZones.Clear(); _pavingZones.Clear(); RedrawCanvas(); });
@@ -721,6 +787,49 @@ namespace RevitViewPlacer
             funcZonesCard.Child = funcZonesStack;
             sideStack.Children.Add(funcZonesCard);
 
+            // 4.1. Детальная настройка деревьев и озеленения (.rfa с measuredsurvey365)
+            sideStack.Children.Add(CreateSectionHeader("🌳 Деревья и озеленение (.rfa семейства)"));
+
+            Border treesCard = new Border
+            {
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(240, 253, 244)),
+                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(134, 239, 172)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(10, 8, 10, 8),
+                Margin = new Thickness(0, 2, 0, 8)
+            };
+            StackPanel treesStack = new StackPanel();
+            treesStack.Children.Add(new TextBlock
+            {
+                Text = "Деревья можно перетаскивать мышью, удалять правым кликом (или ластиком ✂️) и сажать вручную (🌲):",
+                FontSize = 10.5,
+                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(22, 101, 52)),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 5)
+            });
+            treesStack.Children.Add(CreateFieldRow("Густота озеленения:", _cbTreeDensity));
+            treesStack.Children.Add(CreateFieldRow("Кисть посадки (🌲):", _cbPlantBrushKind));
+            treesStack.Children.Add(_txtTreeStats);
+
+            WrapPanel treePanelBtns = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
+            treePanelBtns.Children.Add(CreateSmallActionButton("🎲 Раскидать заново", (_, _) =>
+            {
+                PushUndoState();
+                _chkPerimeterTrees.IsChecked = true;
+                RegenerateSmartTrees();
+                RedrawCanvas();
+            }));
+            treePanelBtns.Children.Add(CreateSmallActionButton("🧹 Убрать все деревья", (_, _) =>
+            {
+                PushUndoState();
+                _trees.Clear();
+                RedrawCanvas();
+            }));
+            treesStack.Children.Add(treePanelBtns);
+            treesCard.Child = treesStack;
+            sideStack.Children.Add(treesCard);
+
             // 5. Список отрисованных зон с возможностью удаления любой зоны
             sideStack.Children.Add(CreateSectionHeader("Список зон участка (можно удалять / добавлять)"));
             _zonesListPanel = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
@@ -862,9 +971,9 @@ namespace RevitViewPlacer
             double halfW = _buildingWidthM / 2.0;
             double halfL = _buildingLengthM / 2.0;
 
-            // 1. Граница участка (со скосом углов, отступ ~22 м от здания)
-            double bPadX = Math.Max(22.0, halfW * 1.5);
-            double bPadY = Math.Max(20.0, halfL * 1.4);
+            // 1. Граница участка (со скосом углов, отступ ~24 м от здания)
+            double bPadX = Math.Max(24.0, halfW * 1.55);
+            double bPadY = Math.Max(22.0, halfL * 1.45);
 
             double minX = -halfW - bPadX;
             double maxX = halfW + bPadX;
@@ -888,16 +997,30 @@ namespace RevitViewPlacer
             // 3. Асфальтированный проезд вокруг здания (ширина 6 м, отступ 1.5 .. 7.5 м, чистая площадь кольца)
             AddOffsetBandZone("Кольцевой проезд (асфальт 6 м)", 1.5, 7.5, isPaving: false, isDefaultRing: true);
 
-            // 4. Гостевая парковка и въезд
-            AddFrontParkingZone();
+            // 4. Въезд с улицы к кольцевому проезду
+            _asphaltZones.Add(new SiteZonePolygon
+            {
+                Name = "Главный въезд с улицы (асфальт 6 м)",
+                CategoryKey = "ASPHALT",
+                Points =
+                [
+                    new Point2D(-halfW - 7.5, minY),
+                    new Point2D(-halfW - 7.5, -halfL - 7.5),
+                    new Point2D(-halfW - 1.5, -halfL - 7.5),
+                    new Point2D(-halfW - 1.5, minY)
+                ]
+            });
+
+            // 5. Красивая автоматическая расстановка деревьев и кустарников в зелёных зонах
+            RegenerateSmartTrees();
         }
 
         private void SetRectangularBoundary()
         {
             double halfW = _buildingWidthM / 2.0;
             double halfL = _buildingLengthM / 2.0;
-            double bPadX = Math.Max(22.0, halfW * 1.5);
-            double bPadY = Math.Max(20.0, halfL * 1.4);
+            double bPadX = Math.Max(24.0, halfW * 1.55);
+            double bPadY = Math.Max(22.0, halfL * 1.45);
 
             _boundaryPoints =
             [
@@ -906,7 +1029,37 @@ namespace RevitViewPlacer
                 new Point2D(halfW + bPadX, halfL + bPadY),
                 new Point2D(halfW + bPadX, -halfL - bPadY)
             ];
+            RegenerateSmartTrees();
             RedrawCanvas();
+        }
+
+        private void RegenerateSmartTrees()
+        {
+            int density = _cbTreeDensity?.SelectedIndex ?? 1;
+            bool hasBlind = _pavingZones.Any(z => z.IsDefaultPerimeterRing);
+            bool hasRoad = _asphaltZones.Any(z => z.IsDefaultPerimeterRing);
+            var blockedRects = ComputeActiveFunctionalZoneRects()
+                .Select(z => (z.X0, z.Y0, z.X0 + z.W, z.Y0 + z.H))
+                .ToList();
+
+            _trees = SiteTreeFamilyManager.GenerateSmartLandscapeMeters(
+                _boundaryPoints,
+                _buildingWidthM,
+                _buildingLengthM,
+                hasBlind,
+                hasRoad,
+                _asphaltZones,
+                _pavingZones,
+                blockedRects,
+                densityLevel: density);
+        }
+
+        private void PruneTreesInsideZone(SiteZonePolygon zone)
+        {
+            if (zone.Points.Count < 3) return;
+            _trees.RemoveAll(t =>
+                SiteTreeFamilyManager.IsPointInPolygon(t.Position.X, t.Position.Y, zone.Points) ||
+                SiteTreeFamilyManager.DistanceToPolygonEdges(t.Position.X, t.Position.Y, zone.Points) < 1.0);
         }
 
         private void AddOffsetBandZone(string name, double innerDistM, double outerDistM, bool isPaving, bool isDefaultRing)
@@ -1241,9 +1394,24 @@ namespace RevitViewPlacer
                 }
             }
 
-            // Обновляем экспликацию площадей в правой панели
+            // Обновляем экспликацию площадей и счётчик деревьев в правой панели
             UpdateExplicationValues();
             UpdateZonesList();
+            UpdateTreeStatsText();
+        }
+
+        private void UpdateTreeStatsText()
+        {
+            if (_txtTreeStats == null) return;
+            if (_chkPerimeterTrees?.IsChecked != true)
+            {
+                _txtTreeStats.Text = "Озеленение отключено (0 шт.)";
+                return;
+            }
+            int dec = _trees.Count(t => t.Kind is SitePlantKind.DeciduousLarge or SitePlantKind.DeciduousMedium);
+            int pine = _trees.Count(t => t.Kind == SitePlantKind.ConiferPine);
+            int shrub = _trees.Count(t => t.Kind == SitePlantKind.ShrubBush);
+            _txtTreeStats.Text = $"Лиственных: {dec} | Хвойных: {pine} | Кустарников: {shrub} (всего {_trees.Count})";
         }
 
         private void DrawEditableZoneVertices(SiteZonePolygon zone, double cx, double cy, WpfColor dotColor)
@@ -1331,7 +1499,54 @@ namespace RevitViewPlacer
 
             if (e.ChangedButton == MouseButton.Left)
             {
-                if (_currentTool is EditorTool.DrawBoundary or EditorTool.DrawAsphalt or EditorTool.DrawPaving)
+                if (_currentTool == EditorTool.PlantTree)
+                {
+                    PushUndoState();
+                    _chkPerimeterTrees.IsChecked = true;
+                    SitePlantKind selectedKind = (_cbPlantBrushKind?.SelectedIndex ?? 0) switch
+                    {
+                        1 => SitePlantKind.DeciduousMedium,
+                        2 => SitePlantKind.ConiferPine,
+                        3 => SitePlantKind.ShrubBush,
+                        _ => SitePlantKind.DeciduousLarge
+                    };
+                    double radM = selectedKind switch
+                    {
+                        SitePlantKind.ShrubBush => 1.1,
+                        SitePlantKind.ConiferPine => 2.0,
+                        SitePlantKind.DeciduousMedium => 2.1,
+                        _ => 2.5
+                    };
+                    _trees.Add(new SiteTreeItem
+                    {
+                        Position = worldPt,
+                        Kind = selectedKind,
+                        CrownRadiusM = radM,
+                        RotationRad = (_trees.Count * 1.17) % (Math.PI * 2.0)
+                    });
+                    RedrawCanvas();
+                    return;
+                }
+                else if (_currentTool == EditorTool.EraseTree)
+                {
+                    int hitTree = FindHitTreeIndex(screenPt, cx, cy);
+                    if (hitTree >= 0)
+                    {
+                        PushUndoState();
+                        _trees.RemoveAt(hitTree);
+                        _isErasingTreesDrag = true;
+                        _canvas.CaptureMouse();
+                        RedrawCanvas();
+                    }
+                    else
+                    {
+                        _dragStartSnapshot = CaptureState();
+                        _isErasingTreesDrag = true;
+                        _canvas.CaptureMouse();
+                    }
+                    return;
+                }
+                else if (_currentTool is EditorTool.DrawBoundary or EditorTool.DrawAsphalt or EditorTool.DrawPaving)
                 {
                     // Замыкание при клике рядом с первой точкой (зелёный кружок)
                     if (_currentDrawingPoints.Count >= 3)
@@ -1389,6 +1604,20 @@ namespace RevitViewPlacer
                         }
                     }
 
+                    // 3. Проверяем захват дерева/кустарника для перетаскивания мышью
+                    if (_chkPerimeterTrees?.IsChecked == true)
+                    {
+                        int hitTree = FindHitTreeIndex(screenPt, cx, cy);
+                        if (hitTree >= 0)
+                        {
+                            _dragStartSnapshot = CaptureState();
+                            _dragStartPoint = _trees[hitTree].Position;
+                            _draggingTreeIndex = hitTree;
+                            _canvas.CaptureMouse();
+                            return;
+                        }
+                    }
+
                     // Иначе — панорамирование левой кнопкой в режиме навигации
                     _lastDragPoint = screenPt;
                 }
@@ -1397,7 +1626,6 @@ namespace RevitViewPlacer
             {
                 if (_currentDrawingPoints.Count >= 3)
                 {
-                    // Правый клик при >= 3 точках сразу замыкает полигон
                     FinishCurrentPolygon();
                 }
                 else if (_currentDrawingPoints.Count > 0)
@@ -1408,6 +1636,19 @@ namespace RevitViewPlacer
                 }
                 else
                 {
+                    // Правый клик прямо по дереву мгновенно удаляет его!
+                    if (_chkPerimeterTrees?.IsChecked == true)
+                    {
+                        int hitTree = FindHitTreeIndex(screenPt, cx, cy);
+                        if (hitTree >= 0)
+                        {
+                            PushUndoState();
+                            _trees.RemoveAt(hitTree);
+                            _toolPromptText.Text = "Дерево удалено (Ctrl+Z — вернуть).";
+                            RedrawCanvas();
+                            return;
+                        }
+                    }
                     _lastDragPoint = screenPt;
                 }
             }
@@ -1428,6 +1669,33 @@ namespace RevitViewPlacer
                 _currentMouseMeters.X,
                 _currentMouseMeters.Y,
                 _zoomPxPerM);
+
+            // Ластик деревьев при зажатой левой кнопке мыши
+            if (_isErasingTreesDrag && e.LeftButton == MouseButtonState.Pressed)
+            {
+                double cx = _canvas.ActualWidth / 2.0;
+                double cy = _canvas.ActualHeight / 2.0;
+                int hit = FindHitTreeIndex(screenPt, cx, cy);
+                if (hit >= 0)
+                {
+                    if (_dragStartSnapshot != null)
+                    {
+                        PushSnapshot(_dragStartSnapshot);
+                        _dragStartSnapshot = null;
+                    }
+                    _trees.RemoveAt(hit);
+                    RedrawCanvas();
+                }
+                return;
+            }
+
+            // Перетаскивание дерева мышью
+            if (_draggingTreeIndex >= 0 && _draggingTreeIndex < _trees.Count && e.LeftButton == MouseButtonState.Pressed)
+            {
+                _trees[_draggingTreeIndex].Position = _currentMouseMeters;
+                RedrawCanvas();
+                return;
+            }
 
             // Перетаскивание вершины границы участка
             if (_draggingBoundaryVertexIndex >= 0 && _draggingBoundaryVertexIndex < _boundaryPoints.Count && e.LeftButton == MouseButtonState.Pressed)
@@ -1467,7 +1735,15 @@ namespace RevitViewPlacer
 
         private void Canvas_MouseUp(object sender, MouseButtonEventArgs e)
         {
-            if (_draggingBoundaryVertexIndex >= 0 || _draggingZone != null)
+            if (_isErasingTreesDrag)
+            {
+                _isErasingTreesDrag = false;
+                _dragStartSnapshot = null;
+                _canvas.ReleaseMouseCapture();
+                RedrawCanvas();
+            }
+
+            if (_draggingBoundaryVertexIndex >= 0 || _draggingZone != null || _draggingTreeIndex >= 0)
             {
                 if (_dragStartSnapshot != null && _dragStartPoint != null)
                 {
@@ -1479,6 +1755,10 @@ namespace RevitViewPlacer
                     else if (_draggingZone != null && _draggingZoneVertexIndex >= 0 && _draggingZoneVertexIndex < _draggingZone.Points.Count)
                     {
                         finalPoint = _draggingZone.Points[_draggingZoneVertexIndex];
+                    }
+                    else if (_draggingTreeIndex >= 0 && _draggingTreeIndex < _trees.Count)
+                    {
+                        finalPoint = _trees[_draggingTreeIndex].Position;
                     }
 
                     if (finalPoint != null)
@@ -1497,6 +1777,7 @@ namespace RevitViewPlacer
                 _draggingBoundaryVertexIndex = -1;
                 _draggingZone = null;
                 _draggingZoneVertexIndex = -1;
+                _draggingTreeIndex = -1;
                 _canvas.ReleaseMouseCapture();
                 RedrawCanvas();
             }
@@ -1529,26 +1810,35 @@ namespace RevitViewPlacer
             {
                 case EditorTool.DrawBoundary:
                     _boundaryPoints = pts;
+                    _trees.RemoveAll(t => !SiteTreeFamilyManager.IsPointInPolygon(t.Position.X, t.Position.Y, _boundaryPoints));
                     _currentTool = EditorTool.Select;
                     break;
 
                 case EditorTool.DrawAsphalt:
-                    _asphaltZones.Add(new SiteZonePolygon
+                {
+                    SiteZonePolygon z = new SiteZonePolygon
                     {
                         Name = $"Асфальтированная зона #{_asphaltZones.Count + 1}",
                         CategoryKey = "ASPHALT",
                         Points = pts
-                    });
+                    };
+                    _asphaltZones.Add(z);
+                    PruneTreesInsideZone(z);
                     break;
+                }
 
                 case EditorTool.DrawPaving:
-                    _pavingZones.Add(new SiteZonePolygon
+                {
+                    SiteZonePolygon z = new SiteZonePolygon
                     {
                         Name = $"Тротуар / мощение #{_pavingZones.Count + 1}",
                         CategoryKey = "PAVING",
                         Points = pts
-                    });
+                    };
+                    _pavingZones.Add(z);
+                    PruneTreesInsideZone(z);
                     break;
+                }
             }
 
             UpdateToolSelectionUI();
@@ -1591,18 +1881,21 @@ namespace RevitViewPlacer
             double wasteArea = (_chkWasteSite?.IsChecked == true) ? 19.3 : 0.0;
             double dockArea = (_chkServiceDock?.IsChecked == true) ? 63.0 : 0.0;
             double tpArea = (_chkUtilityBlock?.IsChecked == true) ? 15.8 : 0.0;
+            double guestArea = (_chkGuestParking?.IsChecked == true) ? 100.0 : 0.0;
+            double staffArea = (_chkStaffParking?.IsChecked == true) ? 50.0 : 0.0;
 
-            double asphaltArea = _asphaltZones.Sum(z => z.CalculateAreaM2()) + dockArea;
+            double asphaltArea = _asphaltZones.Sum(z => z.CalculateAreaM2()) + dockArea + guestArea + staffArea;
             double pavingArea = _pavingZones.Sum(z => z.CalculateAreaM2()) + terrArea + plazaArea + kidsArea + wasteArea;
             double buildingConstructed = _buildingAreaM2 + tpArea;
             double greenArea = Math.Max(0.0, totalSiteArea - buildingConstructed - asphaltArea - pavingArea);
 
-            double bldgPct = totalSiteArea > 0 ? (buildingConstructed / totalSiteArea) * 100.0 : 0.0;
-            double asphPct = totalSiteArea > 0 ? (asphaltArea / totalSiteArea) * 100.0 : 0.0;
-            double pavPct = totalSiteArea > 0 ? (pavingArea / totalSiteArea) * 100.0 : 0.0;
-            double grnPct = totalSiteArea > 0 ? (greenArea / totalSiteArea) * 100.0 : 0.0;
+            double pctBase = Math.Max(totalSiteArea, buildingConstructed + asphaltArea + pavingArea + greenArea);
+            double bldgPct = pctBase > 0 ? (buildingConstructed / pctBase) * 100.0 : 0.0;
+            double asphPct = pctBase > 0 ? (asphaltArea / pctBase) * 100.0 : 0.0;
+            double pavPct = pctBase > 0 ? (pavingArea / pctBase) * 100.0 : 0.0;
+            double grnPct = pctBase > 0 ? (greenArea / pctBase) * 100.0 : 0.0;
 
-            double kz = totalSiteArea > 0 ? buildingConstructed / totalSiteArea : 0.0;
+            double kz = totalSiteArea > 0 ? Math.Min(1.0, buildingConstructed / totalSiteArea) : 0.0;
             double koz = totalSiteArea > 0 ? greenArea / totalSiteArea : 0.0;
 
             _txtBuildingArea.Text = $"{buildingConstructed:F1} м² ({bldgPct:F1}%)";
@@ -1695,8 +1988,10 @@ namespace RevitViewPlacer
             double wasteArea = (_chkWasteSite?.IsChecked == true) ? 19.3 : 0.0;
             double dockArea = (_chkServiceDock?.IsChecked == true) ? 63.0 : 0.0;
             double tpArea = (_chkUtilityBlock?.IsChecked == true) ? 15.8 : 0.0;
+            double guestArea = (_chkGuestParking?.IsChecked == true) ? 100.0 : 0.0;
+            double staffArea = (_chkStaffParking?.IsChecked == true) ? 50.0 : 0.0;
 
-            double asphaltArea = _asphaltZones.Sum(z => z.CalculateAreaM2()) + dockArea;
+            double asphaltArea = _asphaltZones.Sum(z => z.CalculateAreaM2()) + dockArea + guestArea + staffArea;
             double pavingArea = _pavingZones.Sum(z => z.CalculateAreaM2()) + terrArea + plazaArea + kidsArea + wasteArea;
             double greenArea = Math.Max(0.0, totalSiteArea - _buildingAreaM2 - tpArea - asphaltArea - pavingArea);
 
@@ -1719,6 +2014,9 @@ namespace RevitViewPlacer
                 IncludeStaffParking = _chkStaffParking?.IsChecked == true,
                 IncludePerimeterFence = _chkPerimeterFence?.IsChecked == true,
                 IncludePerimeterTrees = _chkPerimeterTrees?.IsChecked == true,
+                UseCustomTreeList = true,
+                TreeDensityLevel = _cbTreeDensity?.SelectedIndex ?? 1,
+                Trees = (_chkPerimeterTrees?.IsChecked == true) ? _trees.Select(t => t.Clone()).ToList() : [],
 
                 BuildingColor = new RevitColor(255, 255, 255),
                 AsphaltColor = GetSelectedAsphaltRevitColor(),
@@ -1855,13 +2153,17 @@ namespace RevitViewPlacer
             HighlightButton(_btnToolBoundary, _currentTool == EditorTool.DrawBoundary);
             HighlightButton(_btnToolAsphalt, _currentTool == EditorTool.DrawAsphalt);
             HighlightButton(_btnToolPaving, _currentTool == EditorTool.DrawPaving);
+            HighlightButton(_btnToolPlantTree, _currentTool == EditorTool.PlantTree);
+            HighlightButton(_btnToolEraseTree, _currentTool == EditorTool.EraseTree);
 
             _toolPromptText.Text = _currentTool switch
             {
-                EditorTool.DrawBoundary => "Отрисовка контура участка: кликайте по точкам (Ctrl+Z — отмена точки, клик в зелёную начальную точку — замкнуть).",
-                EditorTool.DrawAsphalt => "Отрисовка асфальтированной зоны: кликайте по углам дороги/парковки (Ctrl+Z — отмена точки, клик в зелёную точку — замкнуть).",
-                EditorTool.DrawPaving => "Отрисовка тротуара/плитки: кликайте по углам пешеходной зоны (Ctrl+Z — отмена точки, клик в зелёную точку — замкнуть).",
-                _ => "Навигация: перетаскивайте вершины мышью, колесо — зум, Ctrl+Z — отменить действие, Ctrl+Y — повторить."
+                EditorTool.DrawBoundary => "Отрисовка контура участка: кликайте по точкам (Ctrl+Z — отмена точки, клик в зелёную точку — замкнуть).",
+                EditorTool.DrawAsphalt => "Отрисовка асфальта: кликайте по углам дороги/стоянки (клик в зелёную точку или ПКМ — замкнуть).",
+                EditorTool.DrawPaving => "Отрисовка тротуара/плитки: кликайте по углам пешеходной зоны (клик в зелёную точку или ПКМ — замкнуть).",
+                EditorTool.PlantTree => "Посадка озеленения: ЛКМ — посадить выбранное дерево/куст, ПКМ по дереву — удалить.",
+                EditorTool.EraseTree => "Ластик озеленения: кликайте или зажмите ЛКМ и проведите по деревьям, чтобы убрать лишние.",
+                _ => "Навигация: тяните вершины и деревья мышью, ПКМ по дереву — удалить, колесо — зум, Ctrl+Z — отмена."
             };
         }
 
@@ -2154,6 +2456,8 @@ namespace RevitViewPlacer
                 _boundaryPoints,
                 _asphaltZones,
                 _pavingZones,
+                _trees,
+                _cbTreeDensity?.SelectedIndex ?? 1,
                 _chkTerrace?.IsChecked ?? true,
                 _chkFountainPlaza?.IsChecked ?? true,
                 _chkGuestParking?.IsChecked ?? true,
@@ -2203,6 +2507,8 @@ namespace RevitViewPlacer
                 {
                     _pavingZones.Add(EditorHistoryState.CloneZone(z));
                 }
+                _trees = state.Trees.Select(t => t.Clone()).ToList();
+                if (_cbTreeDensity != null) _cbTreeDensity.SelectedIndex = state.TreeDensityLevel;
 
                 if (_chkTerrace != null) _chkTerrace.IsChecked = state.IncludeTerrace;
                 if (_chkFountainPlaza != null) _chkFountainPlaza.IsChecked = state.IncludeFountainPlaza;
@@ -2327,107 +2633,242 @@ namespace RevitViewPlacer
 
         private void SetAllFunctionalZones(bool isEnabled)
         {
-            _chkTerrace.IsChecked = isEnabled;
-            _chkFountainPlaza.IsChecked = isEnabled;
-            _chkGuestParking.IsChecked = isEnabled;
-            _chkServiceDock.IsChecked = isEnabled;
-            _chkWasteSite.IsChecked = isEnabled;
-            _chkPlayground.IsChecked = isEnabled;
-            _chkUtilityBlock.IsChecked = isEnabled;
-            _chkStaffParking.IsChecked = isEnabled;
-            _chkPerimeterFence.IsChecked = isEnabled;
-            _chkPerimeterTrees.IsChecked = isEnabled;
+            _isRestoringState = true;
+            try
+            {
+                _chkTerrace.IsChecked = isEnabled;
+                _chkFountainPlaza.IsChecked = isEnabled;
+                _chkGuestParking.IsChecked = isEnabled;
+                _chkServiceDock.IsChecked = isEnabled;
+                _chkWasteSite.IsChecked = isEnabled;
+                _chkPlayground.IsChecked = isEnabled;
+                _chkUtilityBlock.IsChecked = isEnabled;
+                _chkStaffParking.IsChecked = isEnabled;
+                _chkPerimeterFence.IsChecked = isEnabled;
+                _chkPerimeterTrees.IsChecked = isEnabled;
+            }
+            finally
+            {
+                _isRestoringState = false;
+            }
+
+            if (isEnabled && _trees.Count == 0)
+            {
+                RegenerateSmartTrees();
+            }
             UpdateExplicationValues();
             RedrawCanvas();
         }
 
-        private void DrawFunctionalZonesPreview(double cx, double cy)
+        private List<(double X0, double Y0, double W, double H, WpfBrush Fill, WpfBrush Stroke, string Label)> ComputeActiveFunctionalZoneRects()
         {
+            List<(double X0, double Y0, double W, double H, WpfBrush Fill, WpfBrush Stroke, string Label)> list = [];
             double halfW = _buildingWidthM / 2.0;
             double halfL = _buildingLengthM / 2.0;
 
-            // 1. Летняя веранда (если включена)
+            // Южный фасад (парадный): раскладываем веранду, сквер и гостевую парковку без взаимного наложения
+            double southYTop = -halfL - 7.8;
+
             if (_chkTerrace?.IsChecked == true)
             {
-                double terrW = Math.Clamp(_buildingWidthM * 0.65, 9.0, 16.0);
-                double terrH = 7.0;
-                double tx0 = -terrW / 2.0;
-                double ty0 = -halfL - 7.5 - terrH;
-                DrawPreviewRectZone(tx0, ty0, terrW, terrH, cx, cy,
+                double terrW = Math.Clamp(_buildingWidthM * 0.55, 9.0, 14.0);
+                double terrH = 6.5;
+                list.Add((-terrW / 2.0, southYTop - terrH, terrW, terrH,
                     new WpfSolidColorBrush(WpfColor.FromArgb(220, 245, 230, 211)),
                     new WpfSolidColorBrush(WpfColor.FromRgb(180, 83, 9)),
-                    "☕ Летняя веранда (№ 2)");
+                    "☕ Летняя веранда (№ 2)"));
             }
 
-            // 2. Входной сквер с фонтаном (если включен)
             if (_chkFountainPlaza?.IsChecked == true)
             {
-                double plzW = 12.0;
-                double plzH = 8.0;
-                double px0 = Math.Min(halfW + 1.0, 12.0);
-                double py0 = -halfL - 7.5 - plzH;
-                DrawPreviewRectZone(px0, py0, plzW, plzH, cx, cy,
-                    new WpfSolidColorBrush(WpfColor.FromArgb(200, 224, 242, 254)),
+                double plzW = 11.5;
+                double plzH = 7.5;
+                double px0 = Math.Max(halfW * 0.35 + 2.0, 8.0);
+                list.Add((px0, southYTop - plzH, plzW, plzH,
+                    new WpfSolidColorBrush(WpfColor.FromArgb(205, 224, 242, 254)),
                     new WpfSolidColorBrush(WpfColor.FromRgb(2, 132, 199)),
-                    "⛲ Входной сквер (№ 3)");
+                    "⛲ Входной сквер (№ 3)"));
             }
 
-            // 3. Детский игровой уголок (если включен)
+            if (_chkGuestParking?.IsChecked == true)
+            {
+                double gpW = Math.Max(15.0, Math.Min(25.0, _buildingWidthM * 0.75));
+                double gpH = 5.2;
+                double gpY0 = southYTop - 8.5 - gpH;
+                list.Add((-gpW / 2.0, gpY0, gpW, gpH,
+                    new WpfSolidColorBrush(WpfColor.FromArgb(215, 71, 85, 105)),
+                    new WpfSolidColorBrush(WpfColor.FromRgb(248, 250, 252)),
+                    "🅿️ Гостевая стоянка (№ 4)"));
+            }
+
             if (_chkPlayground?.IsChecked == true)
             {
                 double kidW = 7.5;
                 double kidH = 6.0;
-                double kx0 = -halfW - 7.5 - kidW;
-                double ky0 = -halfL;
-                DrawPreviewRectZone(kx0, ky0, kidW, kidH, cx, cy,
-                    new WpfSolidColorBrush(WpfColor.FromArgb(200, 254, 240, 138)),
+                list.Add((-halfW - 8.2 - kidW, -halfL, kidW, kidH,
+                    new WpfSolidColorBrush(WpfColor.FromArgb(205, 254, 240, 138)),
                     new WpfSolidColorBrush(WpfColor.FromRgb(202, 138, 4)),
-                    "🎠 Детский уголок (№ 7)");
+                    "🎠 Детский уголок (№ 7)"));
             }
 
-            // 4. Хоздвор кухни (если включен)
+            // Северный / тыловой фасад: хоздвор, ТБО, служебная стоянка и ТП без наложений
+            double northY0 = halfL + 7.8;
+
             if (_chkServiceDock?.IsChecked == true)
             {
                 double dockW = 9.0;
-                double dockH = 7.0;
-                double dx0 = -dockW / 2.0;
-                double dy0 = halfL + 7.5;
-                DrawPreviewRectZone(dx0, dy0, dockW, dockH, cx, cy,
-                    new WpfSolidColorBrush(WpfColor.FromArgb(200, 203, 213, 225)),
+                double dockH = 6.8;
+                list.Add((-dockW / 2.0, northY0, dockW, dockH,
+                    new WpfSolidColorBrush(WpfColor.FromArgb(210, 203, 213, 225)),
                     new WpfSolidColorBrush(WpfColor.FromRgb(71, 85, 105)),
-                    "🚚 Хоздвор кухни (№ 5)");
+                    "🚚 Хоздвор кухни (№ 5)"));
             }
 
-            // 5. Площадка ТБО (если включена)
             if (_chkWasteSite?.IsChecked == true)
             {
                 double wW = 5.5;
                 double wH = 3.5;
-                double wx0 = -halfW - 6.0;
-                double wy0 = halfL + 7.5;
-                DrawPreviewRectZone(wx0, wy0, wW, wH, cx, cy,
-                    new WpfSolidColorBrush(WpfColor.FromArgb(200, 254, 202, 202)),
+                list.Add((-halfW - 7.5, northY0 + 1.0, wW, wH,
+                    new WpfSolidColorBrush(WpfColor.FromArgb(210, 254, 202, 202)),
                     new WpfSolidColorBrush(WpfColor.FromRgb(220, 38, 38)),
-                    "🗑️ ТБО (№ 6)");
+                    "🗑️ ТБО (№ 6)"));
             }
 
-            // 6. Инженерный блок ТП (если включен)
+            if (_chkStaffParking?.IsChecked == true)
+            {
+                double spW = 10.0;
+                double spH = 5.0;
+                list.Add((5.5, northY0 + 0.5, spW, spH,
+                    new WpfSolidColorBrush(WpfColor.FromArgb(210, 100, 116, 139)),
+                    new WpfSolidColorBrush(WpfColor.FromRgb(241, 245, 249)),
+                    "🚙 Стоянка перс. (№ 9)"));
+            }
+
             if (_chkUtilityBlock?.IsChecked == true)
             {
                 double tpW = 4.5;
                 double tpH = 3.5;
-                double tpx0 = halfW + 7.5 + 1.0;
-                double tpy0 = halfL + 4.0;
-                DrawPreviewRectZone(tpx0, tpy0, tpW, tpH, cx, cy,
-                    new WpfSolidColorBrush(WpfColor.FromArgb(200, 226, 232, 240)),
-                    new WpfSolidColorBrush(WpfColor.FromRgb(100, 116, 139)),
-                    "⚡ ТП / блок (№ 8)");
+                list.Add((halfW + 8.5, 0.0, tpW, tpH,
+                    new WpfSolidColorBrush(WpfColor.FromArgb(210, 226, 232, 240)),
+                    new WpfSolidColorBrush(WpfColor.FromRgb(71, 85, 105)),
+                    "⚡ ТП / блок (№ 8)"));
             }
 
-            // 7. Деревья по периметру (если включены)
-            if (_chkPerimeterTrees?.IsChecked == true && _boundaryPoints.Count >= 3)
+            return list;
+        }
+
+        private void DrawFunctionalZonesPreview(double cx, double cy)
+        {
+            foreach (var z in ComputeActiveFunctionalZoneRects())
             {
-                DrawPerimeterTreesPreview(cx, cy);
+                DrawPreviewRectZone(z.X0, z.Y0, z.W, z.H, cx, cy, z.Fill, z.Stroke, z.Label);
+            }
+
+            // Деревья и кустарники (интерактивные)
+            if (_chkPerimeterTrees?.IsChecked == true)
+            {
+                DrawInteractiveTreesOnCanvas(cx, cy);
+            }
+        }
+
+        private int FindHitTreeIndex(System.Windows.Point screenPt, double cx, double cy)
+        {
+            for (int i = _trees.Count - 1; i >= 0; i--)
+            {
+                SiteTreeItem t = _trees[i];
+                System.Windows.Point sc = WorldToScreen(t.Position, cx, cy);
+                double hitR = Math.Max(9.0, t.CrownRadiusM * _zoomPxPerM * 0.95);
+                if ((screenPt - sc).Length <= hitR)
+                {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        private void DrawInteractiveTreesOnCanvas(double cx, double cy)
+        {
+            WpfBrush shadowBrush = new WpfSolidColorBrush(WpfColor.FromArgb(55, 15, 23, 42));
+            WpfBrush decFill = new WpfSolidColorBrush(WpfColor.FromArgb(225, 34, 197, 94));
+            WpfBrush medFill = new WpfSolidColorBrush(WpfColor.FromArgb(225, 74, 222, 128));
+            WpfBrush pineFill = new WpfSolidColorBrush(WpfColor.FromArgb(230, 21, 128, 61));
+            WpfBrush shrubFill = new WpfSolidColorBrush(WpfColor.FromArgb(220, 132, 204, 22));
+            WpfBrush darkStroke = new WpfSolidColorBrush(WpfColor.FromRgb(20, 83, 45));
+            WpfBrush trunkBrush = new WpfSolidColorBrush(WpfColor.FromRgb(120, 53, 15));
+
+            foreach (SiteTreeItem t in _trees)
+            {
+                System.Windows.Point sc = WorldToScreen(t.Position, cx, cy);
+                double rPx = Math.Clamp(t.CrownRadiusM * _zoomPxPerM, 4.5, 42.0);
+                double diam = rPx * 2.0;
+
+                // Мягкая падающая тень кроны
+                WpfEllipse shadow = new WpfEllipse
+                {
+                    Width = diam,
+                    Height = diam,
+                    Fill = shadowBrush,
+                    IsHitTestVisible = false
+                };
+                Canvas.SetLeft(shadow, sc.X - rPx + 2.0);
+                Canvas.SetTop(shadow, sc.Y - rPx + 2.0);
+                _canvas.Children.Add(shadow);
+
+                WpfBrush fill = t.Kind switch
+                {
+                    SitePlantKind.ConiferPine => pineFill,
+                    SitePlantKind.DeciduousMedium => medFill,
+                    SitePlantKind.ShrubBush => shrubFill,
+                    _ => decFill
+                };
+
+                WpfEllipse crown = new WpfEllipse
+                {
+                    Width = diam,
+                    Height = diam,
+                    Fill = fill,
+                    Stroke = darkStroke,
+                    StrokeThickness = t.Kind == SitePlantKind.ShrubBush ? 1.0 : 1.4,
+                    IsHitTestVisible = false
+                };
+                Canvas.SetLeft(crown, sc.X - rPx);
+                Canvas.SetTop(crown, sc.Y - rPx);
+                _canvas.Children.Add(crown);
+
+                // Внутренний рисунок: хвоинки-звезда для сосны или точка ствола для лиственного дерева
+                if (t.Kind == SitePlantKind.ConiferPine && rPx >= 6.0)
+                {
+                    for (int k = 0; k < 3; k++)
+                    {
+                        double ang = (Math.PI * k / 3.0) + t.RotationRad;
+                        double ray = rPx * 0.68;
+                        WpfLine ln = new WpfLine
+                        {
+                            X1 = sc.X - Math.Cos(ang) * ray,
+                            Y1 = sc.Y - Math.Sin(ang) * ray,
+                            X2 = sc.X + Math.Cos(ang) * ray,
+                            Y2 = sc.Y + Math.Sin(ang) * ray,
+                            Stroke = new WpfSolidColorBrush(WpfColor.FromArgb(190, 220, 252, 231)),
+                            StrokeThickness = 1.0,
+                            IsHitTestVisible = false
+                        };
+                        _canvas.Children.Add(ln);
+                    }
+                }
+                else if (t.Kind != SitePlantKind.ShrubBush && rPx >= 6.0)
+                {
+                    double trSz = Math.Max(3.0, rPx * 0.24);
+                    WpfEllipse trunk = new WpfEllipse
+                    {
+                        Width = trSz,
+                        Height = trSz,
+                        Fill = trunkBrush,
+                        IsHitTestVisible = false
+                    };
+                    Canvas.SetLeft(trunk, sc.X - (trSz / 2.0));
+                    Canvas.SetTop(trunk, sc.Y - (trSz / 2.0));
+                    _canvas.Children.Add(trunk);
+                }
             }
         }
 
@@ -2476,46 +2917,6 @@ namespace RevitViewPlacer
             Canvas.SetLeft(badge, scPt.X - 35);
             Canvas.SetTop(badge, scPt.Y - 8);
             _canvas.Children.Add(badge);
-        }
-
-        private void DrawPerimeterTreesPreview(double cx, double cy)
-        {
-            WpfBrush treeBrush = new WpfSolidColorBrush(WpfColor.FromArgb(220, 34, 197, 94));
-            WpfBrush treeStroke = new WpfSolidColorBrush(WpfColor.FromRgb(21, 128, 61));
-
-            for (int i = 0; i < _boundaryPoints.Count; i++)
-            {
-                Point2D p0 = _boundaryPoints[i];
-                Point2D p1 = _boundaryPoints[(i + 1) % _boundaryPoints.Count];
-                double dx = p1.X - p0.X;
-                double dy = p1.Y - p0.Y;
-                double len = Math.Sqrt((dx * dx) + (dy * dy));
-                if (len < 6.0) continue;
-
-                double step = 8.0;
-                double nx = -dy / len;
-                double ny = dx / len;
-
-                for (double t = 4.0; t < len - 4.0; t += step)
-                {
-                    double px = p0.X + (dx * t / len) + (nx * 2.5);
-                    double py = p0.Y + (dy * t / len) + (ny * 2.5);
-                    System.Windows.Point sc = WorldToScreen(new Point2D(px, py), cx, cy);
-
-                    WpfEllipse treeCircle = new WpfEllipse
-                    {
-                        Width = 10,
-                        Height = 10,
-                        Fill = treeBrush,
-                        Stroke = treeStroke,
-                        StrokeThickness = 1.0,
-                        IsHitTestVisible = false
-                    };
-                    Canvas.SetLeft(treeCircle, sc.X - 5);
-                    Canvas.SetTop(treeCircle, sc.Y - 5);
-                    _canvas.Children.Add(treeCircle);
-                }
-            }
         }
     }
 }

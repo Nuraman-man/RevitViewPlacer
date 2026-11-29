@@ -1016,6 +1016,8 @@ namespace RevitViewPlacer
         /// </summary>
         private static SitePlanExplicationData BuildRestaurantSiteByAnalysis(
             Document doc,
+            Level level,
+            ViewPlan sitePlanView,
             BoundingBoxXYZ buildingBox,
             double baseZ,
             CurveLoop buildingLoop,
@@ -1035,7 +1037,6 @@ namespace RevitViewPlacer
             out CurveLoop accountingParkingLoop)
         {
             ElementId siteCatId = new ElementId(BuiltInCategory.OST_Site);
-            ElementId plantingCatId = new ElementId(BuiltInCategory.OST_Planting);
             s_curbMaterialId = materials.CurbConcreteMaterialId;
             drivewayExtraRoadM2 = 0.0;
             walkwayExtraTileM2 = 0.0;
@@ -1050,6 +1051,8 @@ namespace RevitViewPlacer
             bool incStaffParking = editorConfig?.IncludeStaffParking ?? true;
             bool incFence = editorConfig?.IncludePerimeterFence ?? true;
             bool incTrees = editorConfig?.IncludePerimeterTrees ?? true;
+            bool hasRoad = editorConfig?.HasPerimeterRoad ?? true;
+            bool hasBlind = editorConfig?.HasPerimeterBlindArea ?? true;
 
             DrawRedSiteBoundaryWithNodes(doc, siteCatId, siteBoundaryLoop, baseZ, materials);
 
@@ -1063,73 +1066,81 @@ namespace RevitViewPlacer
                 "ГП_3D: Газон и озеленение территории (+15000 мм)",
                 "ГП-ГАЗ");
 
-            // 2. 3D-дорожное полотно: кольцевой проезд вокруг здания (отметка верха -250 мм)
-            CurveLoop roadOutZ = ShiftLoopZ(roadLoop, baseZ - (450.0 * MmToFeet));
-            CurveLoop roadInZ = ShiftLoopZ(blindAreaLoop, baseZ - (450.0 * MmToFeet));
-            roadInZ.Flip();
-
-            Create3DExtrusionDirectShape(
-                doc,
-                siteCatId,
-                [roadOutZ, roadInZ],
-                heightFt: 200.0 * MmToFeet,
-                materials.AsphaltMaterialId,
-                "ГП_3D: Кольцевой проезд и автодорога — асфальт (+6000 мм)",
-                "ГП-ДОР");
-
-            // 3. 3D-отмостка и тротуар вокруг здания (отметка верха -100 мм)
             CurveLoop curbInnerLoop = CurveLoop.CreateViaOffset(
                 buildingLoop,
                 (BlindAreaOffsetMm - CurbWidthMm) * MmToFeet,
                 XYZ.BasisZ);
 
-            CurveLoop blindOutZ = ShiftLoopZ(curbInnerLoop, baseZ - (250.0 * MmToFeet));
-            CurveLoop blindInZ = ShiftLoopZ(buildingLoop, baseZ - (250.0 * MmToFeet));
-            blindInZ.Flip();
+            // 2. 3D-дорожное полотно: кольцевой проезд вокруг здания (если не удален в редакторе)
+            if (hasRoad)
+            {
+                CurveLoop roadOutZ = ShiftLoopZ(roadLoop, baseZ - (450.0 * MmToFeet));
+                CurveLoop roadInZ = ShiftLoopZ(hasBlind ? blindAreaLoop : buildingLoop, baseZ - (450.0 * MmToFeet));
+                roadInZ.Flip();
 
-            Create3DExtrusionDirectShape(
-                doc,
-                siteCatId,
-                [blindOutZ, blindInZ],
-                heightFt: 150.0 * MmToFeet,
-                materials.PavingTileMaterialId,
-                "ГП_3D: Отмостка и тротуары — тротуарная плитка (+1500 мм)",
-                "ГП-ТРОТ");
+                Create3DExtrusionDirectShape(
+                    doc,
+                    siteCatId,
+                    [roadOutZ, roadInZ],
+                    heightFt: 200.0 * MmToFeet,
+                    materials.AsphaltMaterialId,
+                    "ГП_3D: Кольцевой проезд и автодорога — асфальт (+6000 мм)",
+                    "ГП-ДОР");
 
-            // 4. 3D-бордюрный камень БР 100.30.15 (верх на -100 мм, вровень с тротуаром)
-            CurveLoop innerCurbOut = ShiftLoopZ(blindAreaLoop, baseZ - (400.0 * MmToFeet));
-            CurveLoop innerCurbIn = ShiftLoopZ(curbInnerLoop, baseZ - (400.0 * MmToFeet));
-            innerCurbIn.Flip();
+                CurveLoop roadOuterCurbLoop = CurveLoop.CreateViaOffset(
+                    buildingLoop,
+                    (RoadOffsetMm + CurbWidthMm) * MmToFeet,
+                    XYZ.BasisZ);
 
-            Create3DExtrusionDirectShape(
-                doc,
-                siteCatId,
-                [innerCurbOut, innerCurbIn],
-                heightFt: 300.0 * MmToFeet,
-                materials.CurbConcreteMaterialId,
-                "ГП_3D: Бордюрный камень БР 100.30.15 (внутренний)",
-                "ГП-БОРД-1");
+                CurveLoop outerCurbOut = ShiftLoopZ(roadOuterCurbLoop, baseZ - (400.0 * MmToFeet));
+                CurveLoop outerCurbIn = ShiftLoopZ(roadLoop, baseZ - (400.0 * MmToFeet));
+                outerCurbIn.Flip();
 
-            CurveLoop roadOuterCurbLoop = CurveLoop.CreateViaOffset(
-                buildingLoop,
-                (RoadOffsetMm + CurbWidthMm) * MmToFeet,
-                XYZ.BasisZ);
+                Create3DExtrusionDirectShape(
+                    doc,
+                    siteCatId,
+                    [outerCurbOut, outerCurbIn],
+                    heightFt: 300.0 * MmToFeet,
+                    materials.CurbConcreteMaterialId,
+                    "ГП_3D: Бордюрный камень БР 100.30.15 (внешний)",
+                    "ГП-БОРД-2");
+            }
 
-            CurveLoop outerCurbOut = ShiftLoopZ(roadOuterCurbLoop, baseZ - (400.0 * MmToFeet));
-            CurveLoop outerCurbIn = ShiftLoopZ(roadLoop, baseZ - (400.0 * MmToFeet));
-            outerCurbIn.Flip();
+            // 3. 3D-отмостка и тротуар вокруг здания (если не удалена в редакторе)
+            if (hasBlind)
+            {
+                CurveLoop blindOutZ = ShiftLoopZ(curbInnerLoop, baseZ - (250.0 * MmToFeet));
+                CurveLoop blindInZ = ShiftLoopZ(buildingLoop, baseZ - (250.0 * MmToFeet));
+                blindInZ.Flip();
 
-            Create3DExtrusionDirectShape(
-                doc,
-                siteCatId,
-                [outerCurbOut, outerCurbIn],
-                heightFt: 300.0 * MmToFeet,
-                materials.CurbConcreteMaterialId,
-                "ГП_3D: Бордюрный камень БР 100.30.15 (внешний)",
-                "ГП-БОРД-2");
+                Create3DExtrusionDirectShape(
+                    doc,
+                    siteCatId,
+                    [blindOutZ, blindInZ],
+                    heightFt: 150.0 * MmToFeet,
+                    materials.PavingTileMaterialId,
+                    "ГП_3D: Отмостка и тротуары — тротуарная плитка (+1500 мм)",
+                    "ГП-ТРОТ");
+
+                CurveLoop innerCurbOut = ShiftLoopZ(blindAreaLoop, baseZ - (400.0 * MmToFeet));
+                CurveLoop innerCurbIn = ShiftLoopZ(curbInnerLoop, baseZ - (400.0 * MmToFeet));
+                innerCurbIn.Flip();
+
+                Create3DExtrusionDirectShape(
+                    doc,
+                    siteCatId,
+                    [innerCurbOut, innerCurbIn],
+                    heightFt: 300.0 * MmToFeet,
+                    materials.CurbConcreteMaterialId,
+                    "ГП_3D: Бордюрный камень БР 100.30.15 (внутренний)",
+                    "ГП-БОРД-1");
+            }
 
             Rect2 building = new Rect2(buildingBox.Min.X, buildingBox.Min.Y, buildingBox.Max.X, buildingBox.Max.Y);
-            Rect2 ring = building.Expand((RoadOffsetMm + CurbWidthMm) * MmToFeet);
+            double activeRingOffsetFt = hasRoad
+                ? (RoadOffsetMm + CurbWidthMm) * MmToFeet
+                : (hasBlind ? BlindAreaOffsetMm * MmToFeet : 400.0 * MmToFeet);
+            Rect2 ring = building.Expand(activeRingOffsetFt);
             List<XYZ> sitePoly = siteBoundaryLoop.Select(c => c.GetEndPoint(0)).ToList();
             SiteLayoutPlanner planner = new SiteLayoutPlanner(ring, sitePoly, 1.0 * OneMeter, 1.5 * OneMeter);
 
@@ -1360,9 +1371,10 @@ namespace RevitViewPlacer
             }
 
             // --- Хозяйственный въезд (если служебный вход на другом фасаде) ---
+            Rect2? sDrive = null;
             if (serviceDoor.Side != mainDoor.Side)
             {
-                Rect2? sDrive = planner.PlaceDriveway(serviceDoor.Side, serviceAnchor, 4500.0 * MmToFeet);
+                sDrive = planner.PlaceDriveway(serviceDoor.Side, serviceAnchor, 4500.0 * MmToFeet);
                 if (sDrive is Rect2 sd)
                 {
                     Create3DExtrusionDirectShape(doc, siteCatId, [sd.ToLoop(baseZ - (450.0 * MmToFeet))], 200.0 * MmToFeet, materials.AsphaltMaterialId,
@@ -1386,50 +1398,136 @@ namespace RevitViewPlacer
                 }
             }
 
-            // --- Озеленение: деревья по периметру участка в свободных местах + освещение у входа ---
-            List<XYZ> treePts = [];
-            if (incTrees)
+            // --- Детализация проездов: белые стрелки направления движения по ГОСТ 21.508 ---
+            if (hasRoad)
             {
-                for (int i = 0; i < sitePoly.Count; i++)
+                DrawRingRoadTrafficArrows(doc, siteCatId, building, ring, mainDrive, baseZ, materials);
+            }
+
+            // --- Наружное освещение территории (входной сквер + углы кольцевого проезда + въезд) ---
+            {
+                double lampGroundZ = baseZ - (100.0 * MmToFeet);
+                List<GeometryObject> lamps = [];
+                if (plaza is Rect2 pl)
                 {
-                    XYZ p0 = sitePoly[i];
-                    XYZ p1 = sitePoly[(i + 1) % sitePoly.Count];
-                    XYZ d = new XYZ(p1.X - p0.X, p1.Y - p0.Y, 0.0);
-                    double len = d.GetLength();
-                    if (len < 4.0 * OneMeter) continue;
-                    d = d / len;
-                    XYZ inward = new XYZ(-d.Y, d.X, 0.0);
-                    for (double t = 3.0 * OneMeter; t < len - (3.0 * OneMeter); t += 7.0 * OneMeter)
+                    lamps.AddRange(CreateLampSolid(new XYZ(pl.MinX + (400.0 * MmToFeet), pl.MinY + (400.0 * MmToFeet), lampGroundZ), 1.0, 1.0, materials));
+                    lamps.AddRange(CreateLampSolid(new XYZ(pl.MaxX - (400.0 * MmToFeet), pl.MaxY - (400.0 * MmToFeet), lampGroundZ), -1.0, -1.0, materials));
+                }
+                if (hasRoad)
+                {
+                    double lpOff = 550.0 * MmToFeet;
+                    XYZ[] corners =
+                    [
+                        new XYZ(ring.MinX - lpOff, ring.MinY - lpOff, lampGroundZ),
+                        new XYZ(ring.MaxX + lpOff, ring.MinY - lpOff, lampGroundZ),
+                        new XYZ(ring.MaxX + lpOff, ring.MaxY + lpOff, lampGroundZ),
+                        new XYZ(ring.MinX - lpOff, ring.MaxY + lpOff, lampGroundZ)
+                    ];
+                    (double dx, double dy)[] dirs = [(1, 1), (-1, 1), (-1, -1), (1, -1)];
+                    for (int ci = 0; ci < corners.Length; ci++)
                     {
-                        XYZ pos = new XYZ(p0.X + (d.X * t) + (inward.X * 2.5 * OneMeter), p0.Y + (d.Y * t) + (inward.Y * 2.5 * OneMeter), baseZ - (100.0 * MmToFeet));
-                        if (!planner.InsideSite(pos.X, pos.Y)) continue;
-                        if (!planner.IsFree(pos, 2.2 * OneMeter)) continue;
-                        if (extraDriveways.Any(l => LoopBoxContains(l, pos, 2.5 * OneMeter))) continue;
-                        treePts.Add(pos);
+                        if (planner.InsideSite(corners[ci].X, corners[ci].Y))
+                        {
+                            lamps.AddRange(CreateLampSolid(corners[ci], dirs[ci].dx, dirs[ci].dy, materials));
+                        }
                     }
                 }
-
-                List<GeometryObject> treeSolids = [];
-                foreach (XYZ p in treePts)
-                {
-                    treeSolids.AddRange(CreateTreeSolid(p, materials));
-                }
-                AddDirectShape(doc, plantingCatId, treeSolids, "ГП_3D: Деревья по периметру участка ресторана", "ГП-ДЕРЕВЬЯ");
+                AddDirectShape(doc, siteCatId, lamps, "ГП_3D: Мачты наружного освещения территории", "ГП-МАФ");
             }
-            createdTreesCount = treePts.Count;
 
-            if (plaza is Rect2 pl)
+            // --- Периметральное 3D-ограждение по произвольному контуру участка с воротами на въездах ---
+            if (incFence)
             {
-                List<GeometryObject> lamps = [];
-                lamps.AddRange(CreateLampSolid(new XYZ(pl.MinX + (400.0 * MmToFeet), pl.MinY + (400.0 * MmToFeet), baseZ), 1.0, 1.0, materials));
-                lamps.AddRange(CreateLampSolid(new XYZ(pl.MaxX - (400.0 * MmToFeet), pl.MaxY - (400.0 * MmToFeet), baseZ), -1.0, -1.0, materials));
-                AddDirectShape(doc, siteCatId, lamps, "ГП_3D: Освещение входной группы", "ГП-МАФ");
+                List<Rect2> gateRects = [];
+                if (mainDrive is Rect2 gMd) gateRects.Add(gMd.Expand(350.0 * MmToFeet));
+                if (sDrive is Rect2 gSd) gateRects.Add(gSd.Expand(350.0 * MmToFeet));
+                CreatePolygonalSiteFence(doc, siteCatId, sitePoly, baseZ - (100.0 * MmToFeet), gateRects, materials);
+            }
+
+            // --- Озеленение территории реальными .rfa семействами деревьев, сосен и кустарников + ГОСТ 2D-кронами ---
+            XYZ bldgCenterFt = new XYZ((building.MinX + building.MaxX) * 0.5, (building.MinY + building.MaxY) * 0.5, baseZ);
+            if (incTrees)
+            {
+                List<Rect2> hardZonesFt = [building.Expand(600.0 * MmToFeet)];
+                if (hasRoad) hardZonesFt.Add(ring);
+                else if (hasBlind) hardZonesFt.Add(building.Expand(BlindAreaOffsetMm * MmToFeet));
+
+                if (terrace is Rect2 zT) hardZonesFt.Add(zT);
+                if (plaza is Rect2 zP) hardZonesFt.Add(zP);
+                if (kids is Rect2 zK) hardZonesFt.Add(zK);
+                if (guest is Rect2 zG) hardZonesFt.Add(zG.Expand(400.0 * MmToFeet));
+                if (staff is Rect2 zS) hardZonesFt.Add(zS.Expand(400.0 * MmToFeet));
+                if (dock is Rect2 zD) hardZonesFt.Add(zD.Expand(400.0 * MmToFeet));
+                if (waste is Rect2 zW) hardZonesFt.Add(zW.Expand(300.0 * MmToFeet));
+                if (tp is Rect2 zU) hardZonesFt.Add(zU.Expand(400.0 * MmToFeet));
+                if (mainDrive is Rect2 zMd) hardZonesFt.Add(zMd.Expand(600.0 * MmToFeet));
+                if (sDrive is Rect2 zSd) hardZonesFt.Add(zSd.Expand(600.0 * MmToFeet));
+
+                List<SiteTreeItem> finalTrees;
+                if (editorConfig is { UseCustomTreeList: true })
+                {
+                    // Уважаем выбор и расстановку пользователя в редакторе (включая полное удаление 0 деревьев),
+                    // лишь защищая от попадания ствола прямо на построенные 3D-проезды/здание/парковку
+                    finalTrees = editorConfig.Trees
+                        .Where(t =>
+                        {
+                            double fx = bldgCenterFt.X + (t.Position.X / 0.3048);
+                            double fy = bldgCenterFt.Y + (t.Position.Y / 0.3048);
+                            if (!planner.InsideSite(fx, fy)) return false;
+                            return !hardZonesFt.Any(hz => fx >= hz.MinX && fx <= hz.MaxX && fy >= hz.MinY && fy <= hz.MaxY);
+                        })
+                        .ToList();
+                }
+                else
+                {
+                    List<Point2D> polyM = sitePoly
+                        .Select(p => new Point2D((p.X - bldgCenterFt.X) * 0.3048, (p.Y - bldgCenterFt.Y) * 0.3048))
+                        .ToList();
+                    List<(double MinX, double MinY, double MaxX, double MaxY)> blockedM = hardZonesFt
+                        .Select(hz => (
+                            (hz.MinX - bldgCenterFt.X) * 0.3048,
+                            (hz.MinY - bldgCenterFt.Y) * 0.3048,
+                            (hz.MaxX - bldgCenterFt.X) * 0.3048,
+                            (hz.MaxY - bldgCenterFt.Y) * 0.3048))
+                        .ToList();
+
+                    finalTrees = SiteTreeFamilyManager.GenerateSmartLandscapeMeters(
+                        polyM,
+                        building.W * 0.3048,
+                        building.H * 0.3048,
+                        hasBlind,
+                        hasRoad,
+                        editorConfig?.AsphaltZones ?? [],
+                        editorConfig?.PavingZones ?? [],
+                        blockedM,
+                        densityLevel: editorConfig?.TreeDensityLevel ?? 1,
+                        randomSeed: 42);
+                }
+
+                createdTreesCount = SiteTreeFamilyManager.PlaceSiteTreesInRevit(
+                    doc,
+                    level,
+                    sitePlanView,
+                    finalTrees,
+                    bldgCenterFt,
+                    baseZ - (100.0 * MmToFeet),
+                    materials.TreeTrunkMaterialId,
+                    materials.TreeFoliageMaterialId,
+                    materials.ShrubFoliageMaterialId,
+                    p => CreateTreeSolid(p, materials));
+            }
+            else
+            {
+                createdTreesCount = 0;
             }
 
             // --- Баланс территории и расчеты ---
             double totalSiteAreaM2 = CalculateCurveLoopAreaM2(siteBoundaryLoop);
-            double blindAreaM2 = Math.Max(0.0, CalculateCurveLoopAreaM2(blindAreaLoop) - buildingAreaM2) + walkwayExtraTileM2;
-            double roadAreaM2 = Math.Max(0.0, CalculateCurveLoopAreaM2(roadLoop) - CalculateCurveLoopAreaM2(blindAreaLoop)) + drivewayExtraRoadM2;
+            double blindRingM2 = hasBlind ? Math.Max(0.0, CalculateCurveLoopAreaM2(blindAreaLoop) - buildingAreaM2) : 0.0;
+            double roadInnerM2 = hasBlind ? CalculateCurveLoopAreaM2(blindAreaLoop) : buildingAreaM2;
+            double roadRingM2 = hasRoad ? Math.Max(0.0, CalculateCurveLoopAreaM2(roadLoop) - roadInnerM2) : 0.0;
+            double blindAreaM2 = blindRingM2 + walkwayExtraTileM2;
+            double roadAreaM2 = roadRingM2 + drivewayExtraRoadM2;
             double sumConstructed = buildingAreaM2 + blindAreaM2 + roadAreaM2 + guestAreaM2 + staffAreaM2 +
                                     terraceAreaM2 + plazaAreaM2 + dockAreaM2 + wasteAreaM2 + kidsAreaM2 + utilityAreaM2;
             double greenM2 = Math.Max(0.0, totalSiteAreaM2 - sumConstructed);
@@ -1541,7 +1639,10 @@ namespace RevitViewPlacer
             {
                 t2.Add([$"{t2Num++}. Детский уголок", "0.2", seats.ToString(), $"{seats * 0.2:F1}", $"{kidsAreaM2:F1}"]);
             }
-            t2.Add([$"{t2Num++}. Озеленение", "1.5", seats.ToString(), $"{seats * 1.5:F1}", $"{greenM2:F1}"]);
+            string greenLabel = createdTreesCount > 0
+                ? $"{t2Num++}. Озеленение ({createdTreesCount} раст.)"
+                : $"{t2Num++}. Озеленение";
+            t2.Add([greenLabel, "1.5", seats.ToString(), $"{seats * 1.5:F1}", $"{greenM2:F1}"]);
 
             bool byHall = hallAreaM2 > 1.0;
             return new SitePlanExplicationData(
@@ -1582,6 +1683,390 @@ namespace RevitViewPlacer
             List<XYZ> pts = GetLoopVertices(loop);
             return p.X >= pts.Min(q => q.X) - pad && p.X <= pts.Max(q => q.X) + pad &&
                    p.Y >= pts.Min(q => q.Y) - pad && p.Y <= pts.Max(q => q.Y) + pad;
+        }
+
+        /// <summary>
+        /// Наносит белую дорожную разметку стрелок направления движения и осевых штрихов на кольцевой проезд и главный въезд.
+        /// </summary>
+        private static void DrawRingRoadTrafficArrows(
+            Document doc,
+            ElementId siteCatId,
+            Rect2 building,
+            Rect2 ring,
+            Rect2? mainDrive,
+            double baseZ,
+            SiteMaterials materials)
+        {
+            try
+            {
+                List<GeometryObject> arrows = [];
+                double z = baseZ - (98.0 * MmToFeet);
+                double h = 14.0 * MmToFeet;
+
+                double southMidY = (building.MinY + (BlindAreaOffsetMm * MmToFeet) + ring.MinY) * 0.5;
+                double northMidY = (building.MaxY + (BlindAreaOffsetMm * MmToFeet) + ring.MaxY) * 0.5;
+                double westMidX = (building.MinX - (BlindAreaOffsetMm * MmToFeet) + ring.MinX) * 0.5;
+                double eastMidX = (building.MaxX + (BlindAreaOffsetMm * MmToFeet) + ring.MaxX) * 0.5;
+
+                AddRoadArrowSolid(arrows, new XYZ(building.CenterX, southMidY, z), 0.0, z, h, materials.WhiteStripeMaterialId);
+                AddRoadArrowSolid(arrows, new XYZ(eastMidX, building.CenterY, z), Math.PI * 0.5, z, h, materials.WhiteStripeMaterialId);
+                AddRoadArrowSolid(arrows, new XYZ(building.CenterX, northMidY, z), Math.PI, z, h, materials.WhiteStripeMaterialId);
+                AddRoadArrowSolid(arrows, new XYZ(westMidX, building.CenterY, z), -Math.PI * 0.5, z, h, materials.WhiteStripeMaterialId);
+
+                if (mainDrive is Rect2 md && md.W > 3.5 * OneMeter && md.H > 3.5 * OneMeter)
+                {
+                    bool vertical = md.H >= md.W;
+                    if (vertical)
+                    {
+                        AddRoadArrowSolid(arrows, new XYZ(md.CenterX + (1.1 * OneMeter), md.CenterY, z), Math.PI * 0.5, z, h, materials.WhiteStripeMaterialId);
+                        AddRoadArrowSolid(arrows, new XYZ(md.CenterX - (1.1 * OneMeter), md.CenterY, z), -Math.PI * 0.5, z, h, materials.WhiteStripeMaterialId);
+                    }
+                    else
+                    {
+                        AddRoadArrowSolid(arrows, new XYZ(md.CenterX, md.CenterY - (1.1 * OneMeter), z), 0.0, z, h, materials.WhiteStripeMaterialId);
+                        AddRoadArrowSolid(arrows, new XYZ(md.CenterX, md.CenterY + (1.1 * OneMeter), z), Math.PI, z, h, materials.WhiteStripeMaterialId);
+                    }
+                }
+
+                AddDirectShape(doc, siteCatId, arrows, "ГП_3D: Стрелки направления движения транспорта", "ГП-РАЗМ");
+            }
+            catch { }
+        }
+
+        private static void AddRoadArrowSolid(List<GeometryObject> list, XYZ center, double angleRad, double z, double heightFt, ElementId whiteMatId)
+        {
+            try
+            {
+                double cos = Math.Cos(angleRad);
+                double sin = Math.Sin(angleRad);
+                XYZ Rot(double lx, double ly) => new XYZ(center.X + (lx * cos) - (ly * sin), center.Y + (lx * sin) + (ly * cos), z);
+
+                // Стрелка длиной 2.6 м (древко + треугольный наконечник)
+                double shaftHalfW = 140.0 * MmToFeet;
+                double headHalfW = 420.0 * MmToFeet;
+                double tailX = -1300.0 * MmToFeet;
+                double neckX = 350.0 * MmToFeet;
+                double tipX = 1300.0 * MmToFeet;
+
+                XYZ[] pts =
+                [
+                    Rot(tailX, -shaftHalfW),
+                    Rot(neckX, -shaftHalfW),
+                    Rot(neckX, -headHalfW),
+                    Rot(tipX, 0.0),
+                    Rot(neckX, headHalfW),
+                    Rot(neckX, shaftHalfW),
+                    Rot(tailX, shaftHalfW)
+                ];
+
+                CurveLoop loop = new CurveLoop();
+                for (int i = 0; i < pts.Length; i++)
+                {
+                    loop.Append(Line.CreateBound(pts[i], pts[(i + 1) % pts.Length]));
+                }
+                if (!loop.IsCounterclockwise(XYZ.BasisZ)) loop.Flip();
+
+                list.Add(GeometryCreationUtilities.CreateExtrusionGeometry(
+                    [loop], XYZ.BasisZ, heightFt, new SolidOptions(whiteMatId, ElementId.InvalidElementId)));
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// Строит 3D-ограждение по произвольному полигональному контуру участка с автоматическими разрывами под въездные ворота.
+        /// </summary>
+        private static void CreatePolygonalSiteFence(
+            Document doc,
+            ElementId siteCatId,
+            List<XYZ> sitePoly,
+            double groundZ,
+            List<Rect2> gateBoxes,
+            SiteMaterials materials)
+        {
+            if (sitePoly == null || sitePoly.Count < 3) return;
+
+            List<GeometryObject> solids = [];
+            double halfThick = 85.0 * MmToFeet;
+            double plinthH = 320.0 * MmToFeet;
+            double railH = 75.0 * MmToFeet;
+            double postR = 68.0 * MmToFeet;
+            double postStep = 3400.0 * MmToFeet;
+
+            for (int i = 0; i < sitePoly.Count; i++)
+            {
+                XYZ p0 = sitePoly[i];
+                XYZ p1 = sitePoly[(i + 1) % sitePoly.Count];
+                XYZ d = new XYZ(p1.X - p0.X, p1.Y - p0.Y, 0.0);
+                double len = d.GetLength();
+                if (len < 1.2 * OneMeter) continue;
+
+                XYZ dir = d / len;
+                XYZ n = new XYZ(-dir.Y, dir.X, 0.0) * halfThick;
+
+                // Разбиваем ребро на сегменты по 1.2 м и пропускаем участки, попадающие в створ ворот/въездов
+                double step = Math.Min(postStep, len);
+                int subCount = Math.Max(1, (int)Math.Round(len / 1.5 / OneMeter));
+                double subLen = len / subCount;
+
+                int runStart = -1;
+                for (int s = 0; s <= subCount; s++)
+                {
+                    bool blocked = true;
+                    if (s < subCount)
+                    {
+                        double midT = (s + 0.5) * subLen;
+                        double mx = p0.X + (dir.X * midT);
+                        double my = p0.Y + (dir.Y * midT);
+                        blocked = gateBoxes.Any(gb => mx >= gb.MinX && mx <= gb.MaxX && my >= gb.MinY && my <= gb.MaxY);
+                    }
+
+                    if (!blocked && runStart < 0)
+                    {
+                        runStart = s;
+                    }
+                    else if (blocked && runStart >= 0)
+                    {
+                        double tA = runStart * subLen;
+                        double tB = s * subLen;
+                        if (tB - tA >= 0.9 * OneMeter)
+                        {
+                            AddAngledFenceRun(solids, p0 + (dir * tA), p0 + (dir * tB), dir, n, groundZ, plinthH, railH, postR, postStep, materials);
+                        }
+                        runStart = -1;
+                    }
+                }
+            }
+
+            if (solids.Count > 0)
+            {
+                AddDirectShape(doc, siteCatId, solids,
+                    "ГП_3D: Периметральное ограждение территории (забор 1.8 м с воротами)", "ГП-ЗАБОР");
+            }
+        }
+
+        private static void AddAngledFenceRun(
+            List<GeometryObject> solids,
+            XYZ a,
+            XYZ b,
+            XYZ dir,
+            XYZ halfNorm,
+            double groundZ,
+            double plinthH,
+            double railH,
+            double postR,
+            double postStep,
+            SiteMaterials materials)
+        {
+            try
+            {
+                double len = (b - a).GetLength();
+                if (len < 300.0 * MmToFeet) return;
+
+                CurveLoop MakeRibbon(double zVal)
+                {
+                    XYZ c1 = new XYZ(a.X + halfNorm.X, a.Y + halfNorm.Y, zVal);
+                    XYZ c2 = new XYZ(b.X + halfNorm.X, b.Y + halfNorm.Y, zVal);
+                    XYZ c3 = new XYZ(b.X - halfNorm.X, b.Y - halfNorm.Y, zVal);
+                    XYZ c4 = new XYZ(a.X - halfNorm.X, a.Y - halfNorm.Y, zVal);
+                    CurveLoop lp = new CurveLoop();
+                    lp.Append(Line.CreateBound(c1, c2));
+                    lp.Append(Line.CreateBound(c2, c3));
+                    lp.Append(Line.CreateBound(c3, c4));
+                    lp.Append(Line.CreateBound(c4, c1));
+                    if (!lp.IsCounterclockwise(XYZ.BasisZ)) lp.Flip();
+                    return lp;
+                }
+
+                solids.Add(GeometryCreationUtilities.CreateExtrusionGeometry(
+                    [MakeRibbon(groundZ - (40.0 * MmToFeet))], XYZ.BasisZ, plinthH,
+                    new SolidOptions(materials.CurbConcreteMaterialId, ElementId.InvalidElementId)));
+
+                solids.Add(GeometryCreationUtilities.CreateExtrusionGeometry(
+                    [MakeRibbon(groundZ + (1020.0 * MmToFeet))], XYZ.BasisZ, railH,
+                    new SolidOptions(materials.MetalDarkMaterialId, ElementId.InvalidElementId)));
+
+                solids.Add(GeometryCreationUtilities.CreateExtrusionGeometry(
+                    [MakeRibbon(groundZ + (1650.0 * MmToFeet))], XYZ.BasisZ, railH,
+                    new SolidOptions(materials.MetalDarkMaterialId, ElementId.InvalidElementId)));
+
+                for (double t = 0.0; t <= len + 1e-4; t += postStep)
+                {
+                    double clampedT = Math.Min(t, len);
+                    XYZ postPt = a + (dir * clampedT);
+                    CurveLoop postLoop = CreateOctagonLoop(postPt.X, postPt.Y, postR, groundZ);
+                    solids.Add(GeometryCreationUtilities.CreateExtrusionGeometry(
+                        [postLoop], XYZ.BasisZ, 1850.0 * MmToFeet,
+                        new SolidOptions(materials.MetalDarkMaterialId, ElementId.InvalidElementId)));
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// Обновляет озеленение и периметральное ограждение для не-ресторанных стилей ГП (Жилой дом, Хостел, Офис, Гостиница):
+        /// заменяет базовые DirectShape-деревья на скачанные .rfa семейства деревьев/кустарников с ГОСТ 2D-кронами
+        /// и учитывает все настройки и ручные правки из SitePlanEditorWindow.
+        /// </summary>
+        private static void ApplySmartTreesAndFenceForNonRestaurant(
+            Document doc,
+            Level level,
+            ViewPlan sitePlanView,
+            BoundingBoxXYZ buildingBox,
+            CurveLoop siteBoundaryLoop,
+            double baseZ,
+            bool hasBlind,
+            bool hasRoad,
+            SiteMaterials materials,
+            SitePlanEditorConfig? editorConfig,
+            ref int createdTreesCount)
+        {
+            ElementId siteCatId = new ElementId(BuiltInCategory.OST_Site);
+            Rect2 building = new Rect2(buildingBox.Min.X, buildingBox.Min.Y, buildingBox.Max.X, buildingBox.Max.Y);
+            Rect2 ring = building.Expand((RoadOffsetMm + CurbWidthMm) * MmToFeet);
+            List<XYZ> sitePoly = siteBoundaryLoop.Select(c => c.GetEndPoint(0)).ToList();
+
+            if (hasRoad)
+            {
+                DrawRingRoadTrafficArrows(doc, siteCatId, building, ring, null, baseZ, materials);
+            }
+
+            // Собираем все построенные твердые покрытия, въезды и площадки, чтобы деревья не попали на асфальт/площадки
+            List<DirectShape> allSiteShapes = new FilteredElementCollector(doc)
+                .OfClass(typeof(DirectShape))
+                .Cast<DirectShape>()
+                .ToList();
+
+            bool incFence = editorConfig?.IncludePerimeterFence ?? true;
+            List<ElementId> oldFenceIds = allSiteShapes
+                .Where(ds => string.Equals(ds.get_Parameter(BuiltInParameter.ALL_MODEL_MARK)?.AsString(), "ГП-ЗАБОР", StringComparison.OrdinalIgnoreCase))
+                .Select(ds => ds.Id)
+                .ToList();
+
+            if (!incFence)
+            {
+                if (oldFenceIds.Count > 0)
+                {
+                    try { doc.Delete(oldFenceIds); } catch { }
+                }
+            }
+            else if (sitePoly.Count != 4 || editorConfig != null)
+            {
+                // Заменяем прямоугольный забор на точный полигональный контур с разрывами на въездах
+                if (oldFenceIds.Count > 0)
+                {
+                    try { doc.Delete(oldFenceIds); } catch { }
+                }
+                List<Rect2> gateBoxes = [];
+                foreach (DirectShape ds in allSiteShapes)
+                {
+                    string? mk = ds.get_Parameter(BuiltInParameter.ALL_MODEL_MARK)?.AsString();
+                    if (mk is "ГП-ВЪЕЗД" or "ГП-АЛЛЕЯ")
+                    {
+                        BoundingBoxXYZ? bb = ds.get_BoundingBox(null);
+                        if (bb != null)
+                        {
+                            gateBoxes.Add(new Rect2(bb.Min.X - (350.0 * MmToFeet), bb.Min.Y - (350.0 * MmToFeet),
+                                bb.Max.X + (350.0 * MmToFeet), bb.Max.Y + (350.0 * MmToFeet)));
+                        }
+                    }
+                }
+                CreatePolygonalSiteFence(doc, siteCatId, sitePoly, baseZ - (100.0 * MmToFeet), gateBoxes, materials);
+            }
+
+            // Удаляем процедурные DirectShape-деревья, чтобы разместить полноценные .rfa семейства растений (или убрать их, если отключены)
+            List<ElementId> oldTreeShapeIds = allSiteShapes
+                .Where(ds => string.Equals(ds.get_Parameter(BuiltInParameter.ALL_MODEL_MARK)?.AsString(), "ГП-ДЕРЕВЬЯ", StringComparison.OrdinalIgnoreCase))
+                .Select(ds => ds.Id)
+                .ToList();
+            if (oldTreeShapeIds.Count > 0)
+            {
+                try { doc.Delete(oldTreeShapeIds); } catch { }
+            }
+
+            bool incTrees = editorConfig?.IncludePerimeterTrees ?? true;
+            if (!incTrees)
+            {
+                createdTreesCount = 0;
+                return;
+            }
+
+            XYZ bldgCenterFt = new XYZ((building.MinX + building.MaxX) * 0.5, (building.MinY + building.MaxY) * 0.5, baseZ);
+            List<Rect2> hardZonesFt = [building.Expand(600.0 * MmToFeet)];
+            if (hasRoad) hardZonesFt.Add(ring);
+            else if (hasBlind) hardZonesFt.Add(building.Expand(BlindAreaOffsetMm * MmToFeet));
+
+            HashSet<string> blockedMarks = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "ГП-ДОР", "ГП-ПАРК", "ГП-ВЪЕЗД", "ГП-АЛЛЕЯ", "ГП-ТРОТ",
+                "ГП-ДЕТИ", "ГП-СПОРТ", "ГП-ОТДЫХ", "ГП-ТБО", "ГП-ТП", "ГП-ТЕННИС",
+                "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "14", "15"
+            };
+
+            foreach (DirectShape ds in allSiteShapes)
+            {
+                if (oldTreeShapeIds.Contains(ds.Id) || oldFenceIds.Contains(ds.Id)) continue;
+                string? mk = ds.get_Parameter(BuiltInParameter.ALL_MODEL_MARK)?.AsString();
+                if (mk != null && blockedMarks.Contains(mk))
+                {
+                    BoundingBoxXYZ? bb = ds.get_BoundingBox(null);
+                    if (bb != null && (bb.Max.X - bb.Min.X) < (sitePoly.Max(p => p.X) - sitePoly.Min(p => p.X)) * 0.92)
+                    {
+                        hardZonesFt.Add(new Rect2(bb.Min.X, bb.Min.Y, bb.Max.X, bb.Max.Y));
+                    }
+                }
+            }
+
+            SiteLayoutPlanner siteChecker = new SiteLayoutPlanner(ring, sitePoly, 0.5 * OneMeter, 0.5 * OneMeter);
+            List<SiteTreeItem> finalTrees;
+            if (editorConfig is { UseCustomTreeList: true })
+            {
+                finalTrees = editorConfig.Trees
+                    .Where(t =>
+                    {
+                        double fx = bldgCenterFt.X + (t.Position.X / 0.3048);
+                        double fy = bldgCenterFt.Y + (t.Position.Y / 0.3048);
+                        if (!siteChecker.InsideSite(fx, fy)) return false;
+                        return !hardZonesFt.Any(hz => fx >= hz.MinX && fx <= hz.MaxX && fy >= hz.MinY && fy <= hz.MaxY);
+                    })
+                    .ToList();
+            }
+            else
+            {
+                List<Point2D> polyM = sitePoly
+                    .Select(p => new Point2D((p.X - bldgCenterFt.X) * 0.3048, (p.Y - bldgCenterFt.Y) * 0.3048))
+                    .ToList();
+                List<(double MinX, double MinY, double MaxX, double MaxY)> blockedM = hardZonesFt
+                    .Select(hz => (
+                        (hz.MinX - bldgCenterFt.X) * 0.3048,
+                        (hz.MinY - bldgCenterFt.Y) * 0.3048,
+                        (hz.MaxX - bldgCenterFt.X) * 0.3048,
+                        (hz.MaxY - bldgCenterFt.Y) * 0.3048))
+                    .ToList();
+
+                finalTrees = SiteTreeFamilyManager.GenerateSmartLandscapeMeters(
+                    polyM,
+                    building.W * 0.3048,
+                    building.H * 0.3048,
+                    hasBlind,
+                    hasRoad,
+                    editorConfig?.AsphaltZones ?? [],
+                    editorConfig?.PavingZones ?? [],
+                    blockedM,
+                    densityLevel: editorConfig?.TreeDensityLevel ?? 1,
+                    randomSeed: 42);
+            }
+
+            createdTreesCount = SiteTreeFamilyManager.PlaceSiteTreesInRevit(
+                doc,
+                level,
+                sitePlanView,
+                finalTrees,
+                bldgCenterFt,
+                baseZ - (100.0 * MmToFeet),
+                materials.TreeTrunkMaterialId,
+                materials.TreeFoliageMaterialId,
+                materials.ShrubFoliageMaterialId,
+                p => CreateTreeSolid(p, materials));
         }
     }
 }
