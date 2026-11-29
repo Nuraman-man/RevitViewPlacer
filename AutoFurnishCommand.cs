@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Windows.Interop;
 using Autodesk.Revit.Attributes;
 using Autodesk.Revit.DB;
@@ -7,7 +8,7 @@ using Autodesk.Revit.UI;
 namespace RevitViewPlacer
 {
     /// <summary>
-    /// Команда Revit для автоматической расстановки мебели по помещениям из библиотек .rfa.
+    /// Команда Revit для автоматической расстановки комплектов мебели по названиям помещений из библиотек .rfa.
     /// </summary>
     [Transaction(TransactionMode.Manual)]
     [Regeneration(RegenerationOption.Manual)]
@@ -34,7 +35,7 @@ namespace RevitViewPlacer
             }
 
             AutoFurnishResult result;
-            using (Transaction tx = new Transaction(doc, "Авторасстановка мебели по помещениям"))
+            using (Transaction tx = new Transaction(doc, "Авторасстановка мебели по названиям помещений"))
             {
                 SheetLayoutEngine.ConfigureSilentTransaction(tx);
                 tx.Start();
@@ -49,19 +50,29 @@ namespace RevitViewPlacer
             }
 
             string summary =
-                $"Размещено экземпляров мебели: {result.PlacedCount}\n" +
-                $"Обработано помещений: {result.RoomsFurnishedCount}\n" +
+                $"Размещено элементов мебели и оборудования: {result.PlacedCount}\n" +
+                $"Меблировано помещений: {result.RoomsFurnishedCount}\n" +
                 $"Удалено старой автомебели: {result.DeletedPreviousCount}";
+
+            if (result.FurnishedRoomSummaries.Count > 0)
+            {
+                var topRooms = result.FurnishedRoomSummaries.Take(15).ToList();
+                summary += "\n\nПо помещениям:\n• " + string.Join("\n• ", topRooms);
+                if (result.FurnishedRoomSummaries.Count > 15)
+                {
+                    summary += $"\n... и ещё {result.FurnishedRoomSummaries.Count - 15} помещ.";
+                }
+            }
 
             if (result.Warnings.Count > 0)
             {
-                summary += "\n\nПредупреждения:\n- " + string.Join("\n- ", result.Warnings);
+                summary += "\n\nПримечания:\n- " + string.Join("\n- ", result.Warnings.Take(8));
             }
 
-            TaskDialog dialog = new TaskDialog("Авторасстановка мебели")
+            TaskDialog dialog = new TaskDialog("Авторасстановка мебели по названиям")
             {
                 MainInstruction = result.PlacedCount > 0
-                    ? "Мебель успешно расставлена!"
+                    ? "Мебель успешно расставлена по названиям помещений!"
                     : "Новые экземпляры не размещены.",
                 MainContent = summary,
                 CommonButtons = TaskDialogCommonButtons.Ok
