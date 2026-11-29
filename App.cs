@@ -81,6 +81,15 @@ namespace RevitViewPlacer
                     ToolTip = "Мастер автоматического построения здания по подложке DWG: выбор слоев осей, стен, проемов, дверей, окон, ступеней и ограждений."
                 };
 
+                PushButtonData autoFurnishBtnData = new PushButtonData(
+                    name: "AutoFurnishButton",
+                    text: "Расстановка\nмебели",
+                    assemblyName: assemblyPath,
+                    className: typeof(AutoFurnishCommand).FullName!)
+                {
+                    ToolTip = "Автоматическая расстановка мебели и оборудования по помещениям (хостел, ресторан, офис, санузлы) из ваших папок с семействами .rfa."
+                };
+
                 PushButtonData pythonRunnerBtnData = new PushButtonData(
                     name: "PythonScriptRunnerButton",
                     text: "Python Скрипт\n(pyRevit / API)",
@@ -96,6 +105,7 @@ namespace RevitViewPlacer
                 panel.AddItem(roomTagBtnData);
                 panel.AddItem(renumberRoomsBtnData);
                 panel.AddItem(applyGostViewStyleBtnData);
+                panel.AddItem(autoFurnishBtnData);
                 panel.AddItem(pythonRunnerBtnData);
                 return Result.Succeeded;
             }
