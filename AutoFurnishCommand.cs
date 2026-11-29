@@ -44,7 +44,8 @@ namespace RevitViewPlacer
                     doc,
                     window.ResultPlanItems,
                     window.ResultConfig,
-                    window.DeletePreviousPluginFurniture);
+                    window.DeletePreviousPluginFurniture,
+                    window.FixRoomSpelling);
 
                 tx.Commit();
             }
@@ -52,7 +53,21 @@ namespace RevitViewPlacer
             string summary =
                 $"Размещено элементов мебели и оборудования: {result.PlacedCount}\n" +
                 $"Меблировано помещений: {result.RoomsFurnishedCount}\n" +
-                $"Удалено старой автомебели: {result.DeletedPreviousCount}";
+                $"Удалено старой автомебели: {result.DeletedPreviousCount}\n" +
+                $"Исправлено названий помещений: {result.SpellFixedCount}";
+
+            if (result.SpellFixes.Count > 0)
+            {
+                var topFixes = result.SpellFixes
+                    .Take(10)
+                    .Select(f => $"№{f.RoomNumber}: «{f.OldName}» → «{f.NewName}»")
+                    .ToList();
+                summary += "\n\nИсправленные опечатки:\n• " + string.Join("\n• ", topFixes);
+                if (result.SpellFixes.Count > 10)
+                {
+                    summary += $"\n... и ещё {result.SpellFixes.Count - 10} исправл.";
+                }
+            }
 
             if (result.FurnishedRoomSummaries.Count > 0)
             {

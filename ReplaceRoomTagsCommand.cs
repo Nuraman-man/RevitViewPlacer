@@ -61,6 +61,8 @@ namespace RevitViewPlacer
                 SheetLayoutEngine.ConfigureSilentTransaction(tx);
                 tx.Start();
 
+                RoomNameSpellChecker.FixAllRoomNamesInDocument(doc);
+
                 if (renumberRooms)
                 {
                     renumResult = RoomRenumberEngine.RenumberAllPlacedRooms(doc);

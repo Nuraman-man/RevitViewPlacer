@@ -31,6 +31,11 @@ namespace RevitViewPlacer
         public ElementId RoomId { get; init; } = ElementId.InvalidElementId;
         public string RoomNumber { get; init; } = string.Empty;
         public string RoomName { get; init; } = string.Empty;
+        public string SuggestedRoomName { get; init; } = string.Empty;
+        public string DisplayRoomName =>
+            string.IsNullOrWhiteSpace(SuggestedRoomName) || string.Equals(RoomName, SuggestedRoomName, StringComparison.Ordinal)
+                ? RoomName
+                : $"{RoomName}  ➔  {SuggestedRoomName}";
         public string LevelName { get; init; } = string.Empty;
         public double AreaM2 { get; init; }
 
@@ -197,6 +202,7 @@ namespace RevitViewPlacer
         private readonly TextBox _doorClearanceBox;
         private readonly CheckBox _syncSameNameCheck;
         private readonly CheckBox _deletePreviousCheck;
+        private readonly CheckBox _fixSpellingCheck;
         private readonly DataGrid _roomsGrid;
         private readonly DataGrid _rulesGrid;
         private bool _isUpdatingRows;
@@ -205,6 +211,7 @@ namespace RevitViewPlacer
         public List<RoomFurnishPlanItem> ResultPlanItems { get; private set; } = [];
         public AutoFurnishConfig ResultConfig => _config;
         public bool DeletePreviousPluginFurniture => _deletePreviousCheck.IsChecked == true;
+        public bool FixRoomSpelling => _fixSpellingCheck.IsChecked == true;
 
         public static readonly List<RoleOption> RoleOptions =
         [
@@ -463,10 +470,10 @@ namespace RevitViewPlacer
             });
             _roomsGrid.Columns.Add(new DataGridTextColumn
             {
-                Header = "Название помещения",
-                Binding = new WpfBinding(nameof(RoomPlanRowViewModel.RoomName)),
+                Header = "Название помещения (автоисправление)",
+                Binding = new WpfBinding(nameof(RoomPlanRowViewModel.DisplayRoomName)),
                 IsReadOnly = true,
-                Width = new DataGridLength(1.0, DataGridLengthUnitType.Star)
+                Width = new DataGridLength(1.15, DataGridLengthUnitType.Star)
             });
             _roomsGrid.Columns.Add(new DataGridTextColumn
             {
@@ -637,15 +644,26 @@ namespace RevitViewPlacer
             bottomBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             bottomBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
+            StackPanel bottomChecks = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            _fixSpellingCheck = new CheckBox
+            {
+                Content = "Исправлять орфографические ошибки и опечатки в названиях помещений (ГОСТ)",
+                IsChecked = true,
+                FontSize = 12.5,
+                FontWeight = FontWeights.Medium,
+                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(30, 41, 59)),
+                Margin = new Thickness(0, 0, 0, 4)
+            };
             _deletePreviousCheck = new CheckBox
             {
                 Content = "Удалить ранее расставленную плагином мебель перед новой генерацией",
                 IsChecked = true,
-                VerticalAlignment = VerticalAlignment.Center,
                 FontSize = 12.5,
                 Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(51, 65, 85))
             };
-            bottomBar.Children.Add(_deletePreviousCheck);
+            bottomChecks.Children.Add(_fixSpellingCheck);
+            bottomChecks.Children.Add(_deletePreviousCheck);
+            bottomBar.Children.Add(bottomChecks);
 
             StackPanel actionBtns = new StackPanel { Orientation = Orientation.Horizontal };
             Button cancelBtn = CreateActionButton("Отмена", false);
@@ -749,6 +767,7 @@ namespace RevitViewPlacer
                         RoomId = item.RoomId,
                         RoomNumber = item.RoomNumber,
                         RoomName = item.RoomName,
+                        SuggestedRoomName = item.SuggestedRoomName,
                         LevelName = item.LevelName,
                         AreaM2 = item.AreaM2,
                         IsSelected = item.IsSelected,
@@ -996,7 +1015,10 @@ namespace RevitViewPlacer
             {
                 RoomId = r.RoomId,
                 RoomNumber = r.RoomNumber,
-                RoomName = r.RoomName,
+                RoomName = _fixSpellingCheck.IsChecked == true && !string.IsNullOrWhiteSpace(r.SuggestedRoomName)
+                    ? r.SuggestedRoomName
+                    : r.RoomName,
+                SuggestedRoomName = r.SuggestedRoomName,
                 LevelName = r.LevelName,
                 AreaM2 = r.AreaM2,
                 IsSelected = r.IsSelected,

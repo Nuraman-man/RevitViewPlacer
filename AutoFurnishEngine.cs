@@ -93,6 +93,7 @@ namespace RevitViewPlacer
         public ElementId RoomId { get; set; } = ElementId.InvalidElementId;
         public string RoomNumber { get; set; } = string.Empty;
         public string RoomName { get; set; } = string.Empty;
+        public string SuggestedRoomName { get; set; } = string.Empty;
         public string LevelName { get; set; } = string.Empty;
         public double AreaM2 { get; set; }
         public bool IsSelected { get; set; } = true;
@@ -107,6 +108,8 @@ namespace RevitViewPlacer
         int PlacedCount,
         int RoomsFurnishedCount,
         int DeletedPreviousCount,
+        int SpellFixedCount,
+        List<RoomSpellFixItem> SpellFixes,
         List<string> FurnishedRoomSummaries,
         List<string> Warnings);
 
@@ -385,13 +388,14 @@ namespace RevitViewPlacer
                 .ThenBy(r => r.Number)
                 .ToList();
 
-            // Сначала определяем базовые роли всех комнат и анализируем связность санузлов (кабинки С/У vs умывальные С/У М, С/У Ж)
-            var tempInfos = new List<(Room Room, string RawName, double AreaM2, RoomFunctionalRole Role, PlacementStrategy Strategy, CustomRoomNameRule? Custom)>();
+            // Сначала исправляем опечатки в памяти для точного распознавания ролей и анализируем связность санузлов
+            var tempInfos = new List<(Room Room, string RawName, string CorrectedName, double AreaM2, RoomFunctionalRole Role, PlacementStrategy Strategy, CustomRoomNameRule? Custom)>();
             foreach (Room room in rooms)
             {
                 string rawName = (room.get_Parameter(BuiltInParameter.ROOM_NAME)?.AsString() ?? room.Name ?? string.Empty).Trim();
+                string correctedName = RoomNameSpellChecker.SuggestCorrectedRoomName(rawName);
                 double areaM2 = Math.Round(room.Area * SqFeetToSqMeters, 2);
-                CustomRoomNameRule? matchedCustom = MatchCustomRule(rawName, customRules);
+                CustomRoomNameRule? matchedCustom = MatchCustomRule(correctedName, customRules) ?? MatchCustomRule(rawName, customRules);
 
                 RoomFunctionalRole role;
                 PlacementStrategy strategy;
@@ -402,10 +406,10 @@ namespace RevitViewPlacer
                 }
                 else
                 {
-                    (role, strategy) = InferRoleAndStrategyByRoomName(rawName, areaM2, preset);
+                    (role, strategy) = InferRoleAndStrategyByRoomName(correctedName, areaM2, preset);
                 }
 
-                tempInfos.Add((room, rawName, areaM2, role, strategy, matchedCustom));
+                tempInfos.Add((room, rawName, correctedName, areaM2, role, strategy, matchedCustom));
             }
 
             Dictionary<ElementId, RestroomSubMode> restroomModes = AnalyzeRestroomSubModes(
@@ -430,17 +434,18 @@ namespace RevitViewPlacer
                 }
                 else
                 {
-                    primaryFamily = FindPrimaryFamilyForRole(info.Role, availableFamilies, subMode, info.RawName, info.AreaM2);
+                    primaryFamily = FindPrimaryFamilyForRole(info.Role, availableFamilies, subMode, info.CorrectedName, info.AreaM2);
                 }
 
                 string kitSummary = BuildKitPreviewText(
-                    info.Role, info.RawName, info.AreaM2, primaryFamily, useFullKit, availableFamilies, subMode);
+                    info.Role, info.CorrectedName, info.AreaM2, primaryFamily, useFullKit, availableFamilies, subMode);
 
                 items.Add(new RoomFurnishPlanItem
                 {
                     RoomId = info.Room.Id,
                     RoomNumber = roomNum,
                     RoomName = info.RawName,
+                    SuggestedRoomName = info.CorrectedName,
                     LevelName = levelName,
                     AreaM2 = info.AreaM2,
                     IsSelected = info.Role != RoomFunctionalRole.Skip && primaryFamily != null,
@@ -1424,13 +1429,20 @@ namespace RevitViewPlacer
             Document doc,
             List<RoomFurnishPlanItem> planItems,
             AutoFurnishConfig config,
-            bool deletePreviousPluginFurniture)
+            bool deletePreviousPluginFurniture,
+            bool fixRoomSpelling = true)
         {
             List<string> warnings = [];
             List<string> roomSummaries = [];
             int deletedCount = 0;
             int placedCount = 0;
             int roomsFurnished = 0;
+            RoomSpellCheckResult spellResult = new RoomSpellCheckResult(0, []);
+
+            if (fixRoomSpelling)
+            {
+                spellResult = RoomNameSpellChecker.FixAllRoomNamesInDocument(doc);
+            }
 
             if (deletePreviousPluginFurniture)
             {
@@ -1555,11 +1567,19 @@ namespace RevitViewPlacer
                 {
                     placedCount += placedInRoom;
                     roomsFurnished++;
-                    roomSummaries.Add($"№{item.RoomNumber} «{item.RoomName}» ({item.AreaM2} м²): {placedInRoom} шт.");
+                    string shownName = !string.IsNullOrWhiteSpace(item.SuggestedRoomName) ? item.SuggestedRoomName : item.RoomName;
+                    roomSummaries.Add($"№{item.RoomNumber} «{shownName}» ({item.AreaM2} м²): {placedInRoom} шт.");
                 }
             }
 
-            return new AutoFurnishResult(placedCount, roomsFurnished, deletedCount, roomSummaries, warnings);
+            return new AutoFurnishResult(
+                placedCount,
+                roomsFurnished,
+                deletedCount,
+                spellResult.FixedCount,
+                spellResult.Fixes,
+                roomSummaries,
+                warnings);
         }
 
         private static FamilySymbol? GetOrLoadActivatedSymbol(

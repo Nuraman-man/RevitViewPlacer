@@ -88,6 +88,7 @@ namespace RevitViewPlacer
                 {
                     SheetLayoutEngine.ConfigureSilentTransaction(txLoadTb);
                     txLoadTb.Start();
+                    RoomNameSpellChecker.FixAllRoomNamesInDocument(doc);
                     titleBlockSymbol = FindOrLoadCustomTitleBlockSymbol(doc);
                     txLoadTb.Commit();
                 }

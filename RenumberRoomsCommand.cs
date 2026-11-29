@@ -18,20 +18,26 @@ namespace RevitViewPlacer
             Document doc = uidoc.Document;
 
             RoomRenumberResult result;
+            RoomSpellCheckResult spellResult;
             using (Transaction tx = new Transaction(doc, "Упорядочение нумерации помещений по ГОСТ"))
             {
                 SheetLayoutEngine.ConfigureSilentTransaction(tx);
                 tx.Start();
 
+                spellResult = RoomNameSpellChecker.FixAllRoomNamesInDocument(doc);
                 result = RoomRenumberEngine.RenumberAllPlacedRooms(doc, RoomRenumberEngine.ModePerFloor);
 
                 tx.Commit();
             }
 
+            string spellNote = spellResult.FixedCount > 0
+                ? $"\n\nТакже автоматически исправлено опечаток в названиях помещений: {spellResult.FixedCount}."
+                : string.Empty;
+
             TaskDialog report = new TaskDialog("Нумерация помещений по ГОСТ")
             {
                 MainInstruction = "Нумерация помещений успешно упорядочена!",
-                MainContent = result.Message,
+                MainContent = result.Message + spellNote,
                 CommonButtons = TaskDialogCommonButtons.Ok
             };
             report.Show();
