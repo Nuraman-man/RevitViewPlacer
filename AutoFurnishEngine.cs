@@ -80,7 +80,7 @@ namespace RevitViewPlacer
 
     public sealed class AutoFurnishConfig
     {
-        public int ConfigVersion { get; set; } = 2;
+        public int ConfigVersion { get; set; } = 3;
         public List<string> LibraryFolders { get; set; } = [];
         public List<CustomRoomNameRule> CustomRules { get; set; } = [];
         public double GridSpacingMm { get; set; } = 2400.0;
@@ -176,8 +176,14 @@ namespace RevitViewPlacer
 
         public static List<string> GetDefaultRevit2026LibraryFolders()
         {
+            string userPackDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+                "RevitFamilies_Restaurant_Hostel");
+
             string[] candidates =
             [
+                userPackDir,
+                @"C:\Users\gygly\Documents\RevitFamilies_Restaurant_Hostel",
                 @"C:\ProgramData\Autodesk\RVT 2026\Libraries\Russian\Russia\Мебель",
                 @"C:\ProgramData\Autodesk\RVT 2026\Libraries\Russian\Russia\Шкафы",
                 @"C:\ProgramData\Autodesk\RVT 2026\Libraries\Russian\Russia\Сантехника",
@@ -186,7 +192,10 @@ namespace RevitViewPlacer
                 @"C:\ProgramData\Autodesk\RVT 2026\Libraries\Russian\Russia\Система меблировки"
             ];
 
-            return candidates.Where(Directory.Exists).ToList();
+            return candidates
+                .Where(Directory.Exists)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
         }
 
         public static AutoFurnishConfig LoadConfig()
@@ -206,16 +215,18 @@ namespace RevitViewPlacer
 
                         cfg.CustomRules ??= [];
 
-                        if (cfg.ConfigVersion < 2)
+                        if (cfg.ConfigVersion < 3)
                         {
-                            foreach (string defFolder in GetDefaultRevit2026LibraryFolders())
+                            List<string> defaults = GetDefaultRevit2026LibraryFolders();
+                            for (int i = defaults.Count - 1; i >= 0; i--)
                             {
+                                string defFolder = defaults[i];
                                 if (!cfg.LibraryFolders.Contains(defFolder, StringComparer.OrdinalIgnoreCase))
                                 {
-                                    cfg.LibraryFolders.Add(defFolder);
+                                    cfg.LibraryFolders.Insert(0, defFolder);
                                 }
                             }
-                            cfg.ConfigVersion = 2;
+                            cfg.ConfigVersion = 3;
                             SaveConfig(cfg);
                         }
 
@@ -235,7 +246,7 @@ namespace RevitViewPlacer
 
             return new AutoFurnishConfig
             {
-                ConfigVersion = 2,
+                ConfigVersion = 3,
                 LibraryFolders = GetDefaultRevit2026LibraryFolders()
             };
         }
@@ -419,7 +430,7 @@ namespace RevitViewPlacer
                 }
                 else
                 {
-                    primaryFamily = FindPrimaryFamilyForRole(info.Role, availableFamilies, subMode);
+                    primaryFamily = FindPrimaryFamilyForRole(info.Role, availableFamilies, subMode, info.RawName, info.AreaM2);
                 }
 
                 string kitSummary = BuildKitPreviewText(
@@ -834,43 +845,86 @@ namespace RevitViewPlacer
         public static string? FindPrimaryFamilyForRole(
             RoomFunctionalRole role,
             List<FurnitureFamilyEntry> families,
-            RestroomSubMode restroomSubMode = RestroomSubMode.StandardWC)
+            RestroomSubMode restroomSubMode = RestroomSubMode.StandardWC,
+            string? roomName = null,
+            double areaM2 = 15.0)
         {
             if (families.Count == 0 || role == RoomFunctionalRole.Skip)
             {
                 return null;
             }
 
+            string norm = NormalizeRoomName(roomName);
+            bool isDisabledMgn = ContainsAny(norm, "мгн", "инвалид", "универсальн");
+
             if (role == RoomFunctionalRole.BathroomWC && restroomSubMode == RestroomSubMode.WashroomSinksOnly)
             {
                 return FindBestFamilyByKeywords(
                     families,
                     "туалетный столик с раковиной-квадратный",
+                    "sink bathroom modern - shelf (1)",
+                    "sink cloakroom - modern",
                     "туалетный столик с раковиной",
                     "двухдверный модуль с раковиной",
                     "раковина-одиночная",
                     "раковина")?.FullPath;
             }
 
+            if (role == RoomFunctionalRole.BathroomWC && isDisabledMgn)
+            {
+                string? mgnWc = FindBestFamilyByKeywords(families, "3d disabled toilet", "туалет-домашний-3d", "wc with cistern (1)")?.FullPath;
+                if (mgnWc != null) return mgnWc;
+            }
+
+            if (role == RoomFunctionalRole.ShowerRoom && isDisabledMgn)
+            {
+                string? mgnSh = FindBestFamilyByKeywords(families, "3d disabled shower", "basin shower - stall", "душевая кабинка")?.FullPath;
+                if (mgnSh != null) return mgnSh;
+            }
+
+            if (role == RoomFunctionalRole.OfficeCabinet && ContainsAny(norm, "ресепш", "рецепш", "регистратур", "администратор"))
+            {
+                string? rec = FindBestFamilyByKeywords(families, "reception desk", "desk - reception (1)", "desk - reception", "стол-прямоугольный")?.FullPath;
+                if (rec != null) return rec;
+            }
+
+            if (role == RoomFunctionalRole.BedroomHotel && areaM2 >= 13.5 &&
+                ContainsAny(norm, "люкс", "полулюкс", "спальн", "двуспаль", "апартамент"))
+            {
+                string? dbl = FindBestFamilyByKeywords(families, "bed double", "bed with padded back", "bed with wooden back", "кровать-стандарт")?.FullPath;
+                if (dbl != null) return dbl;
+            }
+
+            if (role == RoomFunctionalRole.RestaurantHall && (areaM2 >= 75.0 || norm.Contains("банкет")))
+            {
+                string? bnq = FindBestFamilyByKeywords(
+                    families,
+                    "furn-dining circular 8 seater",
+                    "table - dining w chairs (1)",
+                    "dining circular 4 seater",
+                    "обеденный круглый со стульями")?.FullPath;
+                if (bnq != null) return bnq;
+            }
+
             string[] keywords = role switch
             {
-                RoomFunctionalRole.HostelDorm => ["двухъярус", "bunk", "кровать-стандарт", "кровать-спальное", "кровать-основание", "кровать", "bed"],
-                RoomFunctionalRole.BedroomHotel => ["кровать-стандарт", "кровать-спальное", "кровать-основание", "кровать", "bed"],
-                RoomFunctionalRole.RestaurantHall => ["обеденный круглый со стульями", "обеденный со стульями", "dining", "стол-обеденный", "стол-круглый", "стол"],
-                RoomFunctionalRole.KitchenHot => ["электрическая-кухонная-плита", "кухонная плита", "кухонная_плита", "кухонная-плита", "мини-кухня", "плита"],
-                RoomFunctionalRole.KitchenColdPrep => ["холодильник-дверь_нержавеющая", "холодильник-side", "холодильник", "базовый шкаф-двухдверный модуль с мойкой", "стол-прямоугольный"],
-                RoomFunctionalRole.Dishwashing => ["двухдверный модуль с мойкой", "посудомоечная машина", "кухонная мойка", "мойка"],
-                RoomFunctionalRole.StoragePantry => ["стеллажи с разделителями", "стеллажи", "стеллаж", "высокий шкаф"],
+                RoomFunctionalRole.HostelDorm => ["двухъярус", "bed - bunk", "bed bunk", "bed-bunk", "bunk", "кровать-стандарт", "bed-standard", "кровать", "bed"],
+                RoomFunctionalRole.BedroomHotel => ["bed with wooden back", "bed with padded back", "кровать-стандарт", "bed-standard", "кровать-спальное", "кровать", "bed"],
+                RoomFunctionalRole.RestaurantHall => ["table - dining w chairs (1)", "dining circular 4 seater", "обеденный круглый со стульями", "table - cafe", "dining table", "стол-обеденный", "стол"],
+                RoomFunctionalRole.KitchenHot => ["электрическая-кухонная-плита", "кухонная плита", "кухонная_плита", "кухонная-плита", "мини-кухня", "base - double door for sink", "плита"],
+                RoomFunctionalRole.KitchenColdPrep => ["холодильник-дверь_нержавеющая", "холодильник-side", "холодильник", "base - double door for sink", "базовый шкаф-двухдверный модуль с мойкой", "стол-прямоугольный"],
+                RoomFunctionalRole.Dishwashing => ["двухдверный модуль с мойкой", "base - double door for sink", "посудомоечная машина", "sink kitchen - large 2 basins", "кухонная мойка", "мойка"],
+                RoomFunctionalRole.StoragePantry => ["стеллажи с разделителями", "shelving unit", "стеллажи", "rack01", "book shelving01", "стеллаж", "высокий шкаф"],
                 RoomFunctionalRole.LaundryRoom => ["мойка-с_фронтальной_загрузкой", "мойка-сушилка", "стиральн", "сушилка"],
-                RoomFunctionalRole.LockerWardrobe => ["шкафчики входные", "локер", "locker", "высокий шкаф-две двери", "шкаф"],
-                RoomFunctionalRole.OfficeCabinet => ["письменный", "стол-прямоугольный", "рабочая-поверхность-прямоугольная", "desk", "стол"],
-                RoomFunctionalRole.MeetingRoom => ["переговоров", "стол-эллиптический", "стол-обеденный овальный", "стол-прямоугольный"],
-                RoomFunctionalRole.LectureClassroom => ["стул-лекционный", "стул-стол", "места для сидения-аудитория", "стул"],
-                RoomFunctionalRole.LoungeLobby => ["диван-corbu", "диван-pensi", "диван", "sofa", "кресло-oonyu"],
-                RoomFunctionalRole.BathroomWC => ["туалет-домашний-3d", "унитаз", "туалет", "toilet"],
-                RoomFunctionalRole.BathroomFull => ["ванна-прямоугольная-3d", "ванна-свободно стоящая-3d", "ванна", "bath"],
-                RoomFunctionalRole.ShowerRoom => ["душевая кабинка", "душев", "поддон", "shower"],
-                RoomFunctionalRole.MedicalRoom => ["кровать-больница", "кушетк", "кровать-стандарт"],
+                RoomFunctionalRole.LockerWardrobe => ["locker 4x3", "locker 4x2", "шкафчики входные", "locker x3 row", "lockers 1x3", "локер", "locker", "wardrobe", "шкаф"],
+                RoomFunctionalRole.OfficeCabinet => ["письменный", "стол-прямоугольный", "table - rectangular", "рабочая-поверхность-прямоугольная", "desk", "стол"],
+                RoomFunctionalRole.MeetingRoom => ["переговоров", "large meeting table", "meeting table", "board table", "стол-эллиптический", "table - ellipse", "стол-обеденный овальный"],
+                RoomFunctionalRole.LectureClassroom => ["chair - tablet arm", "chair - auditorium", "стул-лекционный", "стул-стол", "места для сидения-аудитория", "стул"],
+                RoomFunctionalRole.LoungeLobby => ["sofa - waiting room", "sofa three seater", "couch - viper", "диван-corbu", "диван", "couch01", "sofa"],
+                RoomFunctionalRole.BathroomWC => ["туалет-домашний-3d", "wc with cistern (1)", "wc combination (1)", "унитаз", "туалет", "wc (1)"],
+                RoomFunctionalRole.BathroomFull => ["tub bath (1)", "ванна-прямоугольная-3d", "ванна-свободно стоящая-3d", "ванна", "tub bath"],
+                RoomFunctionalRole.ShowerRoom => ["basin shower - stall", "shower (1)", "floor shower tray", "душевая кабинка", "душев", "shower"],
+                RoomFunctionalRole.MedicalRoom => ["bed - hospital", "кровать-больница", "bed-hospital", "кушетк", "кровать-стандарт"],
                 _ => []
             };
 
@@ -898,15 +952,23 @@ namespace RevitViewPlacer
                     continue;
                 }
 
-                bool kwWantsWall = kw.Contains("стена") || kw.Contains("настен");
+                bool kwWantsWall = kw.Contains("стена") || kw.Contains("настен") || kw.Contains("wall");
                 FurnitureFamilyEntry best = candidates
                     .OrderByDescending(c =>
                     {
                         string n = c.Name.ToLowerInvariant();
                         int score = 0;
-                        if (!kwWantsWall && !n.Contains("стена") && !n.Contains("настенн") && !n.Contains("подвесн"))
+                        if (!kwWantsWall &&
+                            !n.Contains("стена") && !n.Contains("настенн") && !n.Contains("подвесн") &&
+                            !n.Contains("wall based") && !n.Contains("wall-based") && !n.Contains("wall hung") &&
+                            !n.Contains("tap ") && !n.Contains("handle") && !n.Contains("grab "))
                         {
-                            score += 10;
+                            score += 12;
+                        }
+                        // Приоритет пользовательскому паку RevitFamilies_Restaurant_Hostel
+                        if (c.FullPath.Contains("RevitFamilies_Restaurant_Hostel", StringComparison.OrdinalIgnoreCase))
+                        {
+                            score += 4;
                         }
                         if (n.Contains("3d"))
                         {
@@ -1004,26 +1066,29 @@ namespace RevitViewPlacer
                 return slots;
             }
 
-            string? chairOffice = FindBestFamilyByKeywords(families, "стул-кресло рабочее (с подлокотниками)", "стул-кресло рабочее", "стул-администратор", "стул")?.FullPath;
-            string? coffeeTable = FindBestFamilyByKeywords(families, "стол-кофейный", "стол-концевой")?.FullPath;
-            string? nightstand = FindBestFamilyByKeywords(families, "стол-прикроватный", "тумб")?.FullPath;
-            string? wardrobe = FindBestFamilyByKeywords(families, "высокий шкаф-две двери", "высокий шкаф-2 двери", "шкаф")?.FullPath;
-            string? dresser = FindBestFamilyByKeywords(families, "комод")?.FullPath;
-            string? desk = FindBestFamilyByKeywords(families, "письменный", "стол-прямоугольный", "стол")?.FullPath;
-            string? lockers = FindBestFamilyByKeywords(families, "шкафчики входные", "локер", "locker")?.FullPath;
-            string? bench = FindBestFamilyByKeywords(families, "скамья-раздевалка", "скамья")?.FullPath;
-            string? shelves = FindBestFamilyByKeywords(families, "стеллажи с разделителями", "стеллажи", "стеллаж")?.FullPath;
-            string? filingCab = FindBestFamilyByKeywords(families, "шкаф-картотека с 4 ящиками", "шкаф-картотека")?.FullPath;
-            string? sofa = FindBestFamilyByKeywords(families, "диван-corbu", "диван-pensi", "диван")?.FullPath;
-            string? armchair = FindBestFamilyByKeywords(families, "кресло-oonyu", "кресло")?.FullPath;
-            string? tvUnit = FindBestFamilyByKeywords(families, "центр развлечений")?.FullPath;
-            string? sinkVanity = FindBestFamilyByKeywords(families, "туалетный столик с раковиной-квадратный", "туалетный столик с раковиной", "двухдверный модуль с раковиной", "раковина-одиночная")?.FullPath;
-            string? toilet3d = FindBestFamilyByKeywords(families, "туалет-домашний-3d", "унитаз", "туалет")?.FullPath;
-            string? kitchenSinkCab = FindBestFamilyByKeywords(families, "базовый шкаф-двухдверный модуль с мойкой", "кухонная мойка")?.FullPath;
+            string? chairOffice = FindBestFamilyByKeywords(families, "chair - office", "chair - desk (1)", "стул-кресло рабочее (с подлокотниками)", "стул-кресло рабочее", "стул-администратор", "стул")?.FullPath;
+            string? coffeeTable = FindBestFamilyByKeywords(families, "table - coffee (1)", "стол-кофейный", "table - end", "стол-концевой")?.FullPath;
+            string? nightstand = FindBestFamilyByKeywords(families, "table - night stand", "table-night stand", "стол-прикроватный", "тумб")?.FullPath;
+            string? wardrobe = FindBestFamilyByKeywords(families, "wardrobe with loft", "wardrobe", "высокий шкаф-две двери", "высокий шкаф-2 двери", "cabinet - storage", "шкаф")?.FullPath;
+            string? dresser = FindBestFamilyByKeywords(families, "chest of drawers - 3 doors", "dresser - detailed", "комод", "dresser")?.FullPath;
+            string? desk = FindBestFamilyByKeywords(families, "письменный", "стол-прямоугольный", "table - rectangular", "стол")?.FullPath;
+            string? receptionDesk = FindBestFamilyByKeywords(families, "reception desk", "desk - reception (1)", "desk - reception")?.FullPath;
+            string? buffetUnit = FindBestFamilyByKeywords(families, "buffet01", "buffet02", "sideboard01", "sideboard", "credenza")?.FullPath;
+            string? lockers = FindBestFamilyByKeywords(families, "locker 4x2", "locker x2 row", "шкафчики входные", "lockers 1x2", "локер", "locker")?.FullPath;
+            string? bench = FindBestFamilyByKeywords(families, "bench - locker room", "скамья-раздевалка", "contemporary bench", "скамья")?.FullPath;
+            string? shelves = FindBestFamilyByKeywords(families, "shelving unit", "стеллажи с разделителями", "rack01", "book shelving01", "стеллажи", "стеллаж")?.FullPath;
+            string? filingCab = FindBestFamilyByKeywords(families, "cabinet file - lateral 4 drawer", "шкаф-картотека с 4 ящиками", "filing cabinet (1)", "шкаф-картотека")?.FullPath;
+            string? sofa = FindBestFamilyByKeywords(families, "couch - viper", "sofa - waiting room", "sofa three seater", "диван-corbu", "couch01", "диван")?.FullPath;
+            string? armchair = FindBestFamilyByKeywords(families, "armchair - crescent", "armchair - viper", "кресло-oonyu", "кресло")?.FullPath;
+            string? tvUnit = FindBestFamilyByKeywords(families, "entertainment center", "центр развлечений", "wall unit02")?.FullPath;
+            string? sinkVanity = FindBestFamilyByKeywords(families, "туалетный столик с раковиной-квадратный", "sink bathroom modern - shelf (1)", "sink cloakroom - modern", "туалетный столик с раковиной", "раковина-одиночная")?.FullPath;
+            string? toilet3d = FindBestFamilyByKeywords(families, "туалет-домашний-3d", "wc with cistern (1)", "wc combination (1)", "унитаз", "туалет")?.FullPath;
+            string? kitchenSinkCab = FindBestFamilyByKeywords(families, "base - double door for sink", "базовый шкаф-двухдверный модуль с мойкой", "sink kitchen - large 2 basins", "кухонная мойка")?.FullPath;
             string? dishwasher = FindBestFamilyByKeywords(families, "посудомоечная машина")?.FullPath;
             string? fridgeComm = FindBestFamilyByKeywords(families, "холодильник-дверь_нержавеющая", "холодильник-side", "холодильник")?.FullPath;
             string? freezer = FindBestFamilyByKeywords(families, "камера_морозильная-дверь-нержавеющая", "камера_морозильная", "холодильник")?.FullPath;
-            string? baseCab = FindBestFamilyByKeywords(families, "базовый шкаф-2 секции", "базовый шкаф-4 ящика", "базовый шкаф")?.FullPath;
+            string? baseCab = FindBestFamilyByKeywords(families, "base - 3 drawers (1)", "базовый шкаф-2 секции", "base - double door", "базовый шкаф")?.FullPath;
+            string? kitchenCart = FindBestFamilyByKeywords(families, "cart01", "cart02")?.FullPath;
             string? dryer = FindBestFamilyByKeywords(families, "сушилка-с-загрузкой-спереди", "сушилка")?.FullPath;
             string? coffeeSys = FindBestFamilyByKeywords(families, "система_кофеварки", "шкаф_для_напитков_под_столешницей")?.FullPath;
 
@@ -1075,9 +1140,10 @@ namespace RevitViewPlacer
                         PlaceInCenterGrid = primaryInGrid || strategy == PlacementStrategy.AlongWall
                     });
 
-                    if (areaM2 >= 22.0)
+                    if (areaM2 >= 20.0)
                     {
                         AddIfValid(slots, sofa, ClampInt((int)Math.Floor(areaM2 / 25.0), 1, 6), sameGapMm: 450.0);
+                        AddIfValid(slots, buffetUnit, areaM2 >= 45.0 ? 2 : 1, sameGapMm: 300.0);
                     }
                     if (ContainsAny(normName, "бар", "буфет", "кофейн", "кафе"))
                     {
@@ -1103,6 +1169,10 @@ namespace RevitViewPlacer
                         AddIfValid(slots, fridgeComm, areaM2 >= 20.0 ? 2 : 1, sameGapMm: 120.0);
                         AddIfValid(slots, desk ?? baseCab, ClampInt((int)Math.Floor(areaM2 / 9.0), 1, 4), sameGapMm: 150.0);
                         AddIfValid(slots, shelves, areaM2 >= 18.0 ? 2 : 1, sameGapMm: 100.0);
+                        if (areaM2 >= 16.0)
+                        {
+                            AddIfValid(slots, kitchenCart, 1, sameGapMm: 200.0);
+                        }
                     }
                     break;
                 }
@@ -1212,6 +1282,11 @@ namespace RevitViewPlacer
 
                 case RoomFunctionalRole.LoungeLobby:
                 {
+                    if (areaM2 >= 18.0 && ContainsAny(normName, "вестибюл", "лобби", "холл", "фойе"))
+                    {
+                        AddIfValid(slots, receptionDesk, 1, chairOffice, 650.0, sameGapMm: 400.0);
+                    }
+
                     int sofas = ClampInt((int)Math.Floor(areaM2 / 10.0), 1, 5);
                     slots.Add(new RoomKitSlot
                     {
