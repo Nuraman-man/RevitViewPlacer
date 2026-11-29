@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Autodesk.Revit.DB;
@@ -49,6 +50,13 @@ namespace RevitViewPlacer
         Skip
     }
 
+    public enum RestroomSubMode
+    {
+        StandardWC,
+        ToiletStallOnly,
+        WashroomSinksOnly
+    }
+
     public sealed class FurnitureFamilyEntry
     {
         public string Name { get; set; } = string.Empty;
@@ -77,7 +85,7 @@ namespace RevitViewPlacer
         public List<CustomRoomNameRule> CustomRules { get; set; } = [];
         public double GridSpacingMm { get; set; } = 2400.0;
         public double DoorClearanceMm { get; set; } = 1150.0;
-        public double WallItemGapMm { get; set; } = 220.0;
+        public double WallItemGapMm { get; set; } = 250.0;
     }
 
     public sealed class RoomFurnishPlanItem
@@ -122,6 +130,8 @@ namespace RevitViewPlacer
     {
         public string FamilyPath { get; init; } = string.Empty;
         public int TargetCount { get; init; } = 1;
+        public double SameSlotGapMm { get; init; } = 250.0;
+        public double WallBackGapMm { get; init; } = 30.0;
         public bool PlaceInCenterGrid { get; init; }
         public bool PlaceInCenterSingle { get; init; }
         public string? CompanionInFrontPath { get; init; }
@@ -144,12 +154,14 @@ namespace RevitViewPlacer
         public XYZ AxisInward { get; init; }
         public double HalfWidth { get; init; }
         public double HalfDepth { get; init; }
+        public int SlotIndex { get; init; }
+        public double SameSlotGapFt { get; init; }
     }
 
     /// <summary>
     /// Интеллектуальный движок автоматической расстановки мебели и оборудования по названиям помещений Revit.
-    /// Распознаёт более 80 русских и английских наименований помещений, собирает комплекты мебели под площадь
-    /// комнаты, учитывает двери, колонны и криволинейные стены.
+    /// Поддерживает ГОСТ-обозначения (С/У, С/У М, С/У Ж, КУИ, ЛК, ЭЩ, ИТП), исправляет смешение латиницы/кириллицы,
+    /// распознаёт топологию общественных санузлов (умывальная зона + кабинки С/У) и выравнивает спинки приборов по стенам.
     /// </summary>
     public static class AutoFurnishEngine
     {
@@ -194,7 +206,6 @@ namespace RevitViewPlacer
 
                         cfg.CustomRules ??= [];
 
-                        // Миграция со старой версии конфига: добавляем «Специальное оборудование», если его еще не было
                         if (cfg.ConfigVersion < 2)
                         {
                             foreach (string defFolder in GetDefaultRevit2026LibraryFolders())
@@ -301,6 +312,9 @@ namespace RevitViewPlacer
             return false;
         }
 
+        /// <summary>
+        /// Нормализует название помещения и приводит латинские буквы-двойники (C/У, C/Y, M, H, P, O, A, E, T, X, B, K) к кириллице.
+        /// </summary>
         public static string NormalizeRoomName(string? name)
         {
             if (string.IsNullOrWhiteSpace(name))
@@ -308,11 +322,37 @@ namespace RevitViewPlacer
                 return string.Empty;
             }
 
-            return name.Trim().ToLowerInvariant().Replace('ё', 'е');
+            return ToCyrillicLookalikes(name.Trim().ToLowerInvariant().Replace('ё', 'е'));
+        }
+
+        private static string ToCyrillicLookalikes(string lower)
+        {
+            StringBuilder sb = new StringBuilder(lower.Length);
+            foreach (char ch in lower)
+            {
+                char mapped = ch switch
+                {
+                    'a' => 'а',
+                    'b' => 'в',
+                    'c' => 'с',
+                    'e' => 'е',
+                    'h' => 'н',
+                    'k' => 'к',
+                    'm' => 'м',
+                    'o' => 'о',
+                    'p' => 'р',
+                    't' => 'т',
+                    'x' => 'х',
+                    'y' => 'у',
+                    _ => ch
+                };
+                sb.Append(mapped);
+            }
+            return sb.ToString();
         }
 
         /// <summary>
-        /// Формирует план расстановки мебели строго на основе названий помещений проекта и пользовательских правил.
+        /// Формирует план расстановки мебели строго на основе названий помещений проекта, топологии санузлов и пользовательских правил.
         /// </summary>
         public static List<RoomFurnishPlanItem> BuildRoomPlan(
             Document doc,
@@ -334,50 +374,67 @@ namespace RevitViewPlacer
                 .ThenBy(r => r.Number)
                 .ToList();
 
-            List<RoomFurnishPlanItem> items = [];
-
+            // Сначала определяем базовые роли всех комнат и анализируем связность санузлов (кабинки С/У vs умывальные С/У М, С/У Ж)
+            var tempInfos = new List<(Room Room, string RawName, double AreaM2, RoomFunctionalRole Role, PlacementStrategy Strategy, CustomRoomNameRule? Custom)>();
             foreach (Room room in rooms)
             {
                 string rawName = (room.get_Parameter(BuiltInParameter.ROOM_NAME)?.AsString() ?? room.Name ?? string.Empty).Trim();
-                string roomNum = room.Number ?? string.Empty;
-                string levelName = levels.TryGetValue(room.LevelId, out Level? lvl) ? lvl.Name : string.Empty;
-                double areaM2 = Math.Round(room.Area * SqFeetToSqMeters, 1);
-
-                // 1. Сначала проверяем пользовательские правила по названию помещения
+                double areaM2 = Math.Round(room.Area * SqFeetToSqMeters, 2);
                 CustomRoomNameRule? matchedCustom = MatchCustomRule(rawName, customRules);
 
                 RoomFunctionalRole role;
                 PlacementStrategy strategy;
-                string? primaryFamily;
-                bool useFullKit = true;
-
                 if (matchedCustom != null)
                 {
                     role = matchedCustom.Role;
                     strategy = matchedCustom.Strategy;
-                    useFullKit = matchedCustom.UseFullKit;
-                    primaryFamily = !string.IsNullOrWhiteSpace(matchedCustom.PrimaryFamilyPath) && File.Exists(matchedCustom.PrimaryFamilyPath)
-                        ? matchedCustom.PrimaryFamilyPath
-                        : FindPrimaryFamilyForRole(role, availableFamilies);
                 }
                 else
                 {
                     (role, strategy) = InferRoleAndStrategyByRoomName(rawName, areaM2, preset);
-                    primaryFamily = FindPrimaryFamilyForRole(role, availableFamilies);
                 }
 
-                string kitSummary = BuildKitPreviewText(role, rawName, areaM2, primaryFamily, useFullKit, availableFamilies);
+                tempInfos.Add((room, rawName, areaM2, role, strategy, matchedCustom));
+            }
+
+            Dictionary<ElementId, RestroomSubMode> restroomModes = AnalyzeRestroomSubModes(
+                doc,
+                tempInfos.Select(t => (t.Room, t.AreaM2, t.Role)).ToList());
+
+            List<RoomFurnishPlanItem> items = [];
+
+            foreach (var info in tempInfos)
+            {
+                string roomNum = info.Room.Number ?? string.Empty;
+                string levelName = levels.TryGetValue(info.Room.LevelId, out Level? lvl) ? lvl.Name : string.Empty;
+                RestroomSubMode subMode = restroomModes.TryGetValue(info.Room.Id, out RestroomSubMode sm)
+                    ? sm
+                    : RestroomSubMode.StandardWC;
+
+                bool useFullKit = info.Custom?.UseFullKit ?? true;
+                string? primaryFamily;
+                if (info.Custom != null && !string.IsNullOrWhiteSpace(info.Custom.PrimaryFamilyPath) && File.Exists(info.Custom.PrimaryFamilyPath))
+                {
+                    primaryFamily = info.Custom.PrimaryFamilyPath;
+                }
+                else
+                {
+                    primaryFamily = FindPrimaryFamilyForRole(info.Role, availableFamilies, subMode);
+                }
+
+                string kitSummary = BuildKitPreviewText(
+                    info.Role, info.RawName, info.AreaM2, primaryFamily, useFullKit, availableFamilies, subMode);
 
                 items.Add(new RoomFurnishPlanItem
                 {
-                    RoomId = room.Id,
+                    RoomId = info.Room.Id,
                     RoomNumber = roomNum,
-                    RoomName = rawName,
+                    RoomName = info.RawName,
                     LevelName = levelName,
-                    AreaM2 = areaM2,
-                    IsSelected = role != RoomFunctionalRole.Skip && primaryFamily != null,
-                    Role = role,
-                    Strategy = strategy,
+                    AreaM2 = info.AreaM2,
+                    IsSelected = info.Role != RoomFunctionalRole.Skip && primaryFamily != null,
+                    Role = info.Role,
+                    Strategy = info.Strategy,
                     SelectedFamilyPath = primaryFamily,
                     UseFullKit = useFullKit,
                     KitSummary = kitSummary
@@ -417,172 +474,184 @@ namespace RevitViewPlacer
         }
 
         /// <summary>
-        /// Определяет функциональное назначение и стратегию расстановки по названию помещения (русский + английский словарь).
+        /// Определяет функциональное назначение и стратегию расстановки по названию помещения (с поддержкой ГОСТ-сокращений и опечаток).
         /// </summary>
         public static (RoomFunctionalRole Role, PlacementStrategy Strategy) InferRoleAndStrategyByRoomName(
             string roomName,
             double areaM2,
             FurnishPreset preset)
         {
-            string lower = NormalizeRoomName(roomName);
-
-            // 1. Транзитные, технические и наружные зоны — всегда пропускаем
-            if (ContainsAny(lower,
-                "коридор", "переход", "галере", "тамбур", "лестниц", "лестнич", "лифт", "шахт",
-                "венткамер", "вентиляц", "электрощит", "щитов", "теплов", "итп", "котельн", "насосн",
-                "водомер", "мусорокам", "технич", "чердак", "кровл", "балкон", "лоджи", "террас",
-                "крыльц", "пандус", "рамп", "дебаркадер", "вестибюль лифт",
-                "corridor", "hallway", "stair", "shaft", "elevator", "lift", "balcony", "terrace", "mech"))
+            if (string.IsNullOrWhiteSpace(roomName))
             {
                 return (RoomFunctionalRole.Skip, PlacementStrategy.AlongWall);
             }
 
-            // 2. Моечная посуды (важно проверять ДО санузлов, чтобы «Общ. мойка» не стала туалетом!)
-            if (ContainsAny(lower,
-                "моечн", "общ. мойк", "общая мойк", "мойка посуд", "мойка столов", "мойка кухон",
-                "посудомо", "dishwash", "scullery"))
+            string rawLower = roomName.Trim().ToLowerInvariant().Replace('ё', 'е');
+            string cyr = ToCyrillicLookalikes(rawLower);
+
+            // 1. Транзитные, коридорные (включая опечатки «коридо», «корридор», «коридо туалета»), тамбуры, шлюзы и тех. помещения — ВСЕГДА ПРОПУСКАЕМ
+            if (ContainsAny(cyr,
+                    "корид", "коррид", "корр.", "проход", "переход", "галере", "тамбур", "шлюз", "предбан",
+                    "лестниц", "лестнич", "лифт", "шахт", "венткамер", "вентиляц", "электрощит", "щитов",
+                    "теплов", "котельн", "насосн", "водомер", "мусорокам", "технич", "тех. пом", "техпом",
+                    "чердак", "кровл", "балкон", "лоджи", "террас", "крыльц", "пандус", "рамп", "дебаркадер",
+                    "серверн", "кроссов", "слаботоч") ||
+                HasWholeToken(cyr, "лк", "ллу", "эщ", "итп", "тп", "ву") ||
+                ContainsAny(rawLower,
+                    "corridor", "hallway", "passage", "vestibule", "stair", "shaft", "elevator", "lift", "balcony", "terrace", "mech"))
+            {
+                return (RoomFunctionalRole.Skip, PlacementStrategy.AlongWall);
+            }
+
+            // 2. Моечная посуды (проверяем ДО санузлов и кухонь, чтобы «Общ. мойка» не попадала в санузлы)
+            if (ContainsAny(cyr,
+                    "моечн", "общ. мойк", "общ.мойк", "общая мойк", "мойка посуд", "мойка столов",
+                    "мойка кухон", "мойка тар", "посудомо") ||
+                cyr == "мойка" ||
+                ContainsAny(rawLower, "dishwash", "scullery"))
             {
                 return (RoomFunctionalRole.Dishwashing, PlacementStrategy.AlongWall);
             }
 
             // 3. Постирочная / Прачечная / Гладильная
-            if (ContainsAny(lower, "постироч", "прачеч", "гладиль", "сушильн", "laundry"))
+            if (ContainsAny(cyr, "постироч", "прачеч", "гладиль", "сушильн") ||
+                ContainsAny(rawLower, "laundry"))
             {
                 return (RoomFunctionalRole.LaundryRoom, PlacementStrategy.AlongWall);
             }
 
-            // 4. Ванная / Душевая / Санузел
-            if (ContainsAny(lower, "ванн", "совмещенный с/у", "совмещенный санузел", "bathroom"))
-            {
-                return (RoomFunctionalRole.BathroomFull, PlacementStrategy.AlongWall);
-            }
-
-            if (ContainsAny(lower, "душев", "душ ", "душ.", "преддушев", "shower") || lower == "душ")
-            {
-                return (RoomFunctionalRole.ShowerRoom, PlacementStrategy.AlongWall);
-            }
-
-            if (ContainsAny(lower,
-                "санузел", "сан. узел", "сан.узел", "с/у", "с.у", "туалет", "уборн", "умывальн",
-                "писсуар", "wc", "restroom", "toilet", "lavatory") || lower == "су")
-            {
-                return (RoomFunctionalRole.BathroomWC, PlacementStrategy.AlongWall);
-            }
-
-            // 5. Кладовые / Склады / Холодильные камеры / Инвентарные / Бельевые
-            if (ContainsAny(lower,
-                "кладов", "склад", "хранен", "инвентар", "куи", "бельев", "архив", "книгохран",
-                "холодильн", "морозильн", "охлаждаем", "загрузоч", "тарн",
-                "storage", "pantry", "closet", "archive"))
+            // 4. Кладовые / КУИ / ПУИ / Склады / Холодильные камеры (проверяем ДО «уборной», чтобы «уборочного инвентаря» не попало в туалет!)
+            if (ContainsAny(cyr,
+                    "кладов", "склад", "хранен", "инвентар", "убороч", "бельев", "архив", "книгохран",
+                    "холодильн", "морозильн", "охлаждаем", "загрузоч", "тарн") ||
+                HasWholeToken(cyr, "куи", "пуи") ||
+                ContainsAny(rawLower, "storage", "pantry", "closet", "archive"))
             {
                 return (RoomFunctionalRole.StoragePantry, PlacementStrategy.AlongWall);
             }
 
+            // 5. Ванная / Душевая / Санузел (включая ГОСТ: «С/У», «C/У», «С/У М», «С/У Ж», «С.У.», «СУ», «Уборная», «WC»)
+            if (ContainsAny(cyr, "ванн", "совмещенный с/у", "совмещенный санузел") ||
+                ContainsAny(rawLower, "bathroom"))
+            {
+                return (RoomFunctionalRole.BathroomFull, PlacementStrategy.AlongWall);
+            }
+
+            if (ContainsAny(cyr, "душев", "преддушев") ||
+                HasWholeToken(cyr, "душ") ||
+                ContainsAny(rawLower, "shower"))
+            {
+                return (RoomFunctionalRole.ShowerRoom, PlacementStrategy.AlongWall);
+            }
+
+            if (IsGostSanuzelName(cyr) ||
+                ContainsAny(cyr, "санузел", "сан. узел", "сан.узел", "сан узел", "туалет", "уборн", "умывальн", "писсуар") ||
+                HasWholeToken(rawLower, "wc") ||
+                ContainsAny(rawLower, "restroom", "toilet", "lavatory", "washroom"))
+            {
+                return (RoomFunctionalRole.BathroomWC, PlacementStrategy.AlongWall);
+            }
+
             // 6. Гардеробные / Раздевалки
-            if (ContainsAny(lower,
-                "гардероб", "раздевал", "камера хран", "вешалк",
-                "locker", "wardrobe", "dressing", "changing"))
+            if (ContainsAny(cyr, "гардероб", "раздевал", "камера хран", "вешалк") ||
+                ContainsAny(rawLower, "locker", "wardrobe", "dressing", "changing"))
             {
                 return (RoomFunctionalRole.LockerWardrobe, PlacementStrategy.AlongWall);
             }
 
-            // 7. Горячий цех / Кухня / Пекарня vs Холодный / Заготовочный цех / Раздаточная
-            if (ContainsAny(lower,
-                "холодный цех", "мясо-рыб", "мясной", "рыбный", "овощной", "заготовоч",
-                "раздаточ", "сервировоч", "фасовоч", "нарезк", "холодной обраб", "prep"))
+            // 7. Холодный / Заготовочный цех vs Горячий цех / Кухня
+            if (ContainsAny(cyr,
+                    "холодный цех", "мясо-рыб", "мясной", "рыбный", "овощной", "заготовоч",
+                    "раздаточ", "сервировоч", "фасовоч", "нарезк", "холодной обраб") ||
+                ContainsAny(rawLower, "prep"))
             {
                 return (RoomFunctionalRole.KitchenColdPrep, PlacementStrategy.AlongWall);
             }
 
-            if (ContainsAny(lower,
-                "кухн", "пищеблок", "горячий цех", "доготовоч", "пекарн", "кондитер", "выпечк",
-                "варочн", "мучной", "кулинар", "kitchen"))
+            if (ContainsAny(cyr,
+                    "кухн", "пищеблок", "горячий цех", "доготовоч", "пекарн", "кондитер", "выпечк",
+                    "варочн", "мучной", "кулинар") ||
+                ContainsAny(rawLower, "kitchen"))
             {
                 return (RoomFunctionalRole.KitchenHot, PlacementStrategy.AlongWall);
             }
 
-            // 8. Переговорные / Конференц-залы и Аудитории / Учебные классы (проверяем ДО общего слова «зал»!)
-            if (ContainsAny(lower,
-                "переговор", "конференц", "совещан", "брифинг", "заседаний",
-                "conference", "meeting", "boardroom"))
+            // 8. Переговорные / Конференц-залы и Аудитории / Учебные классы (ДО общего слова «зал»)
+            if (ContainsAny(cyr, "переговор", "конференц", "совещан", "брифинг", "заседаний") ||
+                ContainsAny(rawLower, "conference", "meeting", "boardroom"))
             {
                 return (RoomFunctionalRole.MeetingRoom, PlacementStrategy.CenterSingle);
             }
 
-            if (ContainsAny(lower,
-                "аудитор", "учебн", "лекцион", "класс", "актовый", "семинар",
-                "lecture", "classroom", "auditorium"))
+            if (ContainsAny(cyr, "аудитор", "учебн", "лекцион", "класс", "актовый", "семинар") ||
+                ContainsAny(rawLower, "lecture", "classroom", "auditorium"))
             {
                 return (RoomFunctionalRole.LectureClassroom, PlacementStrategy.CenterGrid);
             }
 
-            if (ContainsAny(lower, "торгов", "магазин", "маркет", "выставоч"))
+            if (ContainsAny(cyr, "торгов", "магазин", "маркет", "выставоч"))
             {
                 return (RoomFunctionalRole.StoragePantry, PlacementStrategy.AlongWall);
             }
 
             // 9. Обеденный зал / Ресторан / Кафе / Столовая / Бар
-            if (ContainsAny(lower,
-                "зал", "ресторан", "кафе", "столов", "обеден", "банкет", "буфет", "кофейн",
-                "бар", "трапезн", "фудкорт", "приема пищи", "прием пищи", "чайная", "пиццер",
-                "dining", "restaurant", "cafe", "canteen", "bar"))
+            if (ContainsAny(cyr,
+                    "зал", "ресторан", "кафе", "столов", "обеден", "банкет", "буфет", "кофейн",
+                    "бар", "трапезн", "фудкорт", "приема пищи", "прием пищи", "чайная", "пиццер") ||
+                ContainsAny(rawLower, "dining", "restaurant", "cafe", "canteen", "bar"))
             {
                 return (RoomFunctionalRole.RestaurantHall, PlacementStrategy.CenterGridAndWalls);
             }
 
             // 10. Медпункт / Палата / Процедурная
-            if (ContainsAny(lower,
-                "медпункт", "медицин", "врач", "процедур", "палат", "изолятор", "прививоч", "перевязоч",
-                "medical", "nurse", "ward"))
+            if (ContainsAny(cyr, "медпункт", "медицин", "врач", "процедур", "палат", "изолятор", "прививоч", "перевязоч") ||
+                ContainsAny(rawLower, "medical", "nurse", "ward"))
             {
                 return (RoomFunctionalRole.MedicalRoom, PlacementStrategy.AlongWall);
             }
 
             // 11. Хостел / Дормиторий / Многоместные спальни
-            int parsedBeds = ParseCapacityFromRoomName(lower);
-            if (ContainsAny(lower, "хостел", "дормитор", "общежит", "многомест", "казарм", "dorm", "hostel") ||
+            int parsedBeds = ParseCapacityFromRoomName(cyr);
+            if (ContainsAny(cyr, "хостел", "дормитор", "общежит", "многомест", "казарм") ||
+                ContainsAny(rawLower, "dorm", "hostel") ||
                 parsedBeds >= 4)
             {
                 return (RoomFunctionalRole.HostelDorm, PlacementStrategy.AlongWall);
             }
 
             // 12. Жилые комнаты / Спальни / Номера отеля
-            if (ContainsAny(lower,
-                "спальн", "жилая", "жилое", "номер", "люкс", "полулюкс", "апартамент",
-                "гостев", "детск", "комната матер",
-                "bedroom", "guest room", "suite"))
+            if (ContainsAny(cyr, "спальн", "жилая", "жилое", "номер", "люкс", "полулюкс", "апартамент", "гостев", "детск", "комната матер") ||
+                ContainsAny(rawLower, "bedroom", "guest room", "suite"))
             {
                 return (RoomFunctionalRole.BedroomHotel, PlacementStrategy.AlongWall);
             }
 
             // 13. Офисы / Кабинеты / Администрация / Персонал / Ресепшн / Охрана
-            if (ContainsAny(lower,
-                "кабинет", "офис", "коворкинг", "читальн", "библиотек", "администра", "директор",
-                "руководит", "управляющ", "бухгалтер", "персонал", "бытов", "охран", "диспетчер",
-                "дежурн", "комендант", "секретар", "приемн", "ресепш", "рецепш", "касс", "регистратур",
-                "office", "study", "reception", "staff", "security", "admin"))
+            if (ContainsAny(cyr,
+                    "кабинет", "офис", "коворкинг", "читальн", "библиотек", "администра", "директор",
+                    "руководит", "управляющ", "бухгалтер", "персонал", "бытов", "охран", "диспетчер",
+                    "дежурн", "комендант", "секретар", "приемн", "ресепш", "рецепш", "касс", "регистратур") ||
+                ContainsAny(rawLower, "office", "study", "reception", "staff", "security", "admin"))
             {
                 return (RoomFunctionalRole.OfficeCabinet, PlacementStrategy.AlongWall);
             }
 
             // 14. Холл / Вестибюль / Гостиная / Зона отдыха / Ожидание
-            if (ContainsAny(lower,
-                "гостин", "общая комнат", "отдых", "ожидан", "вестибюл", "фойе", "лобби",
-                "лаунж", "холл", "рекреац", "кулуа", "кальян", "каминн",
-                "living", "lounge", "lobby", "waiting", "foyer"))
+            if (ContainsAny(cyr,
+                    "гостин", "общая комнат", "отдых", "ожидан", "вестибюл", "фойе", "лобби",
+                    "лаунж", "холл", "рекреац", "кулуа", "кальян", "каминн") ||
+                ContainsAny(rawLower, "living", "lounge", "lobby", "waiting", "foyer"))
             {
                 return (RoomFunctionalRole.LoungeLobby, PlacementStrategy.AlongWall);
             }
 
-            // Просто слово «Комната» без уточнений
-            if (ContainsAny(lower, "комнат", "room"))
+            if (ContainsAny(cyr, "комнат") || ContainsAny(rawLower, "room"))
             {
                 return preset == FurnishPreset.OfficeFallback
                     ? (RoomFunctionalRole.OfficeCabinet, PlacementStrategy.AlongWall)
                     : (RoomFunctionalRole.BedroomHotel, PlacementStrategy.AlongWall);
             }
 
-            // Если название нестандартное и выбран резервный профиль объекта:
             return preset switch
             {
                 FurnishPreset.HostelFallback => areaM2 >= 8.0
@@ -598,9 +667,27 @@ namespace RevitViewPlacer
             };
         }
 
+        private static bool IsGostSanuzelName(string cyrNormalized)
+        {
+            // Ловит: "с/у", "с/у м", "с/у ж", "с/у мгн", "с/у 1", "с.у.", "с-у", "с\у", "су", "су м", "су ж"
+            return Regex.IsMatch(cyrNormalized, @"(^|[\s.,;:(])с\s*[/\\.\-]\s*у($|[\s.,;:)\dа-я])") ||
+                   HasWholeToken(cyrNormalized, "су");
+        }
+
+        private static bool HasWholeToken(string text, params string[] tokens)
+        {
+            foreach (string token in tokens)
+            {
+                if (Regex.IsMatch(text, $@"(^|[\s.,;:/\\\-()]){Regex.Escape(token)}($|[\s.,;:/\\\-()\d])"))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         private static int ParseCapacityFromRoomName(string normalizedName)
         {
-            // Ищет паттерны вроде "на 4 чел", "на 6 мест", "8-мест", "4 чел."
             Match m1 = Regex.Match(normalizedName, @"на\s+(\d{1,2})\s*(чел|мест|койк|персон)");
             if (m1.Success && int.TryParse(m1.Groups[1].Value, out int n1))
             {
@@ -616,11 +703,153 @@ namespace RevitViewPlacer
             return 0;
         }
 
-        public static string? FindPrimaryFamilyForRole(RoomFunctionalRole role, List<FurnitureFamilyEntry> families)
+        /// <summary>
+        /// Определяет связь между общими умывальными («С/У М», «С/У Ж») и примыкающими к ним индивидуальными кабинками («С/У» до 3.8 м²).
+        /// В маленьких кабинках ставится только унитаз напротив двери, а в общей зоне перед кабинками — только раковины (без открытых унитазов).
+        /// </summary>
+        private static Dictionary<ElementId, RestroomSubMode> AnalyzeRestroomSubModes(
+            Document doc,
+            List<(Room Room, double AreaM2, RoomFunctionalRole Role)> roomInfos)
+        {
+            Dictionary<ElementId, RestroomSubMode> modes = [];
+            var wcRooms = roomInfos.Where(r => r.Role == RoomFunctionalRole.BathroomWC).ToList();
+            if (wcRooms.Count == 0)
+            {
+                return modes;
+            }
+
+            Dictionary<ElementId, List<XYZ>> polygons = [];
+            foreach (var wc in wcRooms)
+            {
+                (List<XYZ> poly, _) = ExtractOuterRoomGeometry(doc, wc.Room);
+                if (poly.Count >= 3)
+                {
+                    polygons[wc.Room.Id] = poly;
+                }
+            }
+
+            // Собираем двери и определяем, какие санузлы соединены дверями друг с другом
+            List<FamilyInstance> doors = new FilteredElementCollector(doc)
+                .OfCategory(BuiltInCategory.OST_Doors)
+                .WhereElementIsNotElementType()
+                .OfType<FamilyInstance>()
+                .ToList();
+
+            double proximityFt = 480.0 * MmToFeet;
+            HashSet<(ElementId, ElementId)> connectedPairs = [];
+
+            foreach (FamilyInstance door in doors)
+            {
+                XYZ? doorPt = GetDoorPoint(door);
+                if (doorPt == null)
+                {
+                    continue;
+                }
+
+                HashSet<ElementId> touchingWcIds = [];
+                if (door.FromRoom != null && polygons.ContainsKey(door.FromRoom.Id))
+                {
+                    touchingWcIds.Add(door.FromRoom.Id);
+                }
+                if (door.ToRoom != null && polygons.ContainsKey(door.ToRoom.Id))
+                {
+                    touchingWcIds.Add(door.ToRoom.Id);
+                }
+
+                foreach (var wc in wcRooms)
+                {
+                    if (wc.Room.LevelId != door.LevelId && door.LevelId != ElementId.InvalidElementId)
+                    {
+                        continue;
+                    }
+
+                    if (polygons.TryGetValue(wc.Room.Id, out List<XYZ>? poly) &&
+                        DistanceToPolygonEdges(doorPt, poly) <= proximityFt)
+                    {
+                        touchingWcIds.Add(wc.Room.Id);
+                    }
+                }
+
+                List<ElementId> ids = touchingWcIds.ToList();
+                for (int i = 0; i < ids.Count; i++)
+                {
+                    for (int j = i + 1; j < ids.Count; j++)
+                    {
+                        connectedPairs.Add((ids[i], ids[j]));
+                        connectedPairs.Add((ids[j], ids[i]));
+                    }
+                }
+            }
+
+            Dictionary<ElementId, double> areaById = wcRooms.ToDictionary(w => w.Room.Id, w => w.AreaM2);
+
+            foreach (var wc in wcRooms)
+            {
+                ElementId id = wc.Room.Id;
+                string norm = NormalizeRoomName(wc.Room.get_Parameter(BuiltInParameter.ROOM_NAME)?.AsString() ?? wc.Room.Name);
+
+                if (norm.Contains("умывальн"))
+                {
+                    modes[id] = RestroomSubMode.WashroomSinksOnly;
+                    continue;
+                }
+
+                // Очень маленькая кабинка С/У (до 2.5 м²) — физически помещает только 1 унитаз
+                if (wc.AreaM2 <= 2.55)
+                {
+                    modes[id] = RestroomSubMode.ToiletStallOnly;
+                    continue;
+                }
+
+                // Кабинка С/У до 3.8 м², открывающаяся в более крупное помещение С/У (С/У М / С/У Ж)
+                if (wc.AreaM2 <= 3.85)
+                {
+                    bool opensToLargerWc = connectedPairs.Any(p =>
+                        p.Item1 == id && areaById.TryGetValue(p.Item2, out double otherArea) && otherArea > 4.2);
+                    if (opensToLargerWc)
+                    {
+                        modes[id] = RestroomSubMode.ToiletStallOnly;
+                        continue;
+                    }
+                }
+
+                // Крупное помещение С/У (например, С/У М 9.07 м², С/У Ж 10.24 м²), в которое выходят маленькие кабинки С/У
+                if (wc.AreaM2 > 4.2)
+                {
+                    bool hasAttachedStalls = connectedPairs.Any(p =>
+                        p.Item1 == id && areaById.TryGetValue(p.Item2, out double stallArea) && stallArea <= 3.85);
+                    if (hasAttachedStalls)
+                    {
+                        modes[id] = RestroomSubMode.WashroomSinksOnly;
+                        continue;
+                    }
+                }
+
+                modes[id] = RestroomSubMode.StandardWC;
+            }
+
+            return modes;
+        }
+
+        public static string? FindPrimaryFamilyForRole(
+            RoomFunctionalRole role,
+            List<FurnitureFamilyEntry> families,
+            RestroomSubMode restroomSubMode = RestroomSubMode.StandardWC)
         {
             if (families.Count == 0 || role == RoomFunctionalRole.Skip)
             {
                 return null;
+            }
+
+            if (role == RoomFunctionalRole.BathroomWC && restroomSubMode == RestroomSubMode.WashroomSinksOnly)
+            {
+                return FindBestFamilyByKeywords(
+                    families,
+                    "туалетный столик с раковиной-квадратный",
+                    "туалетный столик с раковиной",
+                    "двухдверный модуль с раковиной",
+                    "раковина-одиночная",
+                    "раковина")?.FullPath;
             }
 
             string[] keywords = role switch
@@ -669,7 +898,6 @@ namespace RevitViewPlacer
                     continue;
                 }
 
-                // Предпочитаем напольные 3D-семейства настенным и плоским 2D, если ключевое слово само их не просит
                 bool kwWantsWall = kw.Contains("стена") || kw.Contains("настен");
                 FurnitureFamilyEntry best = candidates
                     .OrderByDescending(c =>
@@ -699,16 +927,14 @@ namespace RevitViewPlacer
             return null;
         }
 
-        /// <summary>
-        /// Строит текстовое описание комплекта мебели для отображения в таблице предпросмотра.
-        /// </summary>
         public static string BuildKitPreviewText(
             RoomFunctionalRole role,
             string roomName,
             double areaM2,
             string? primaryFamilyPath,
             bool useFullKit,
-            List<FurnitureFamilyEntry> availableFamilies)
+            List<FurnitureFamilyEntry> availableFamilies,
+            RestroomSubMode restroomSubMode = RestroomSubMode.StandardWC)
         {
             if (role == RoomFunctionalRole.Skip || string.IsNullOrWhiteSpace(primaryFamilyPath))
             {
@@ -722,7 +948,8 @@ namespace RevitViewPlacer
                 PlacementStrategy.AlongWall,
                 primaryFamilyPath,
                 useFullKit,
-                availableFamilies);
+                availableFamilies,
+                restroomSubMode);
 
             if (slots.Count == 0)
             {
@@ -744,9 +971,6 @@ namespace RevitViewPlacer
             return string.Join(", ", parts);
         }
 
-        /// <summary>
-        /// Собирает полный функциональный комплект мебели под конкретное помещение с учетом его названия и площади.
-        /// </summary>
         private static List<RoomKitSlot> BuildKitSlotsForRoom(
             RoomFunctionalRole role,
             string roomName,
@@ -754,7 +978,8 @@ namespace RevitViewPlacer
             PlacementStrategy strategy,
             string primaryPath,
             bool useFullKit,
-            List<FurnitureFamilyEntry> families)
+            List<FurnitureFamilyEntry> families,
+            RestroomSubMode restroomSubMode)
         {
             List<RoomKitSlot> slots = [];
             string normName = NormalizeRoomName(roomName);
@@ -813,13 +1038,13 @@ namespace RevitViewPlacer
                         ? (isBunk ? Math.Max(1, (cap + 1) / 2) : cap)
                         : ClampInt((int)Math.Floor(areaM2 / 4.5), 2, 10);
 
-                    slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = bedsCount });
-                    AddIfValid(slots, lockers ?? wardrobe, ClampInt((bedsCount + 1) / 2, 1, 5));
+                    slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = bedsCount, SameSlotGapMm = 800.0 });
+                    AddIfValid(slots, lockers ?? wardrobe, ClampInt((bedsCount + 1) / 2, 1, 5), sameGapMm: 100.0);
                     if (areaM2 >= 12.0)
                     {
                         AddIfValid(slots, desk, 1, chairOffice, 650.0);
                     }
-                    AddIfValid(slots, nightstand, ClampInt(bedsCount / 2, 1, 4));
+                    AddIfValid(slots, nightstand, ClampInt(bedsCount / 2, 1, 4), sameGapMm: 400.0);
                     break;
                 }
 
@@ -827,8 +1052,8 @@ namespace RevitViewPlacer
                 {
                     int cap = ParseCapacityFromRoomName(normName);
                     int bedsCount = cap > 0 ? ClampInt(cap, 1, 4) : (areaM2 >= 16.0 ? 2 : 1);
-                    slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = bedsCount });
-                    AddIfValid(slots, nightstand, bedsCount);
+                    slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = bedsCount, SameSlotGapMm = 800.0 });
+                    AddIfValid(slots, nightstand, bedsCount, sameGapMm: 400.0);
                     AddIfValid(slots, wardrobe, 1);
                     if (areaM2 >= 11.0)
                     {
@@ -852,12 +1077,12 @@ namespace RevitViewPlacer
 
                     if (areaM2 >= 22.0)
                     {
-                        AddIfValid(slots, sofa, ClampInt((int)Math.Floor(areaM2 / 25.0), 1, 6));
+                        AddIfValid(slots, sofa, ClampInt((int)Math.Floor(areaM2 / 25.0), 1, 6), sameGapMm: 450.0);
                     }
                     if (ContainsAny(normName, "бар", "буфет", "кофейн", "кафе"))
                     {
-                        AddIfValid(slots, coffeeSys ?? baseCab, 1);
-                        AddIfValid(slots, fridgeComm, 1);
+                        AddIfValid(slots, coffeeSys ?? baseCab, 1, sameGapMm: 80.0);
+                        AddIfValid(slots, fridgeComm, 1, sameGapMm: 80.0);
                     }
                     break;
                 }
@@ -866,40 +1091,40 @@ namespace RevitViewPlacer
                 {
                     if (areaM2 < 9.0 || normName.Contains("ниша"))
                     {
-                        slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = 1 });
-                        AddIfValid(slots, kitchenSinkCab, 1);
-                        AddIfValid(slots, fridgeComm, 1);
+                        slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = 1, SameSlotGapMm = 80.0 });
+                        AddIfValid(slots, kitchenSinkCab, 1, sameGapMm: 80.0);
+                        AddIfValid(slots, fridgeComm, 1, sameGapMm: 80.0);
                     }
                     else
                     {
                         int stoves = ClampInt((int)Math.Floor(areaM2 / 14.0), 1, 3);
-                        slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = stoves });
-                        AddIfValid(slots, kitchenSinkCab, 1);
-                        AddIfValid(slots, fridgeComm, areaM2 >= 20.0 ? 2 : 1);
-                        AddIfValid(slots, desk ?? baseCab, ClampInt((int)Math.Floor(areaM2 / 9.0), 1, 4));
-                        AddIfValid(slots, shelves, areaM2 >= 18.0 ? 2 : 1);
+                        slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = stoves, SameSlotGapMm = 120.0 });
+                        AddIfValid(slots, kitchenSinkCab, 1, sameGapMm: 100.0);
+                        AddIfValid(slots, fridgeComm, areaM2 >= 20.0 ? 2 : 1, sameGapMm: 120.0);
+                        AddIfValid(slots, desk ?? baseCab, ClampInt((int)Math.Floor(areaM2 / 9.0), 1, 4), sameGapMm: 150.0);
+                        AddIfValid(slots, shelves, areaM2 >= 18.0 ? 2 : 1, sameGapMm: 100.0);
                     }
                     break;
                 }
 
                 case RoomFunctionalRole.KitchenColdPrep:
                 {
-                    slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = areaM2 >= 18.0 ? 2 : 1 });
-                    AddIfValid(slots, kitchenSinkCab, 1);
-                    AddIfValid(slots, desk ?? baseCab, ClampInt((int)Math.Floor(areaM2 / 7.5), 1, 4));
-                    AddIfValid(slots, shelves, 1);
+                    slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = areaM2 >= 18.0 ? 2 : 1, SameSlotGapMm = 120.0 });
+                    AddIfValid(slots, kitchenSinkCab, 1, sameGapMm: 100.0);
+                    AddIfValid(slots, desk ?? baseCab, ClampInt((int)Math.Floor(areaM2 / 7.5), 1, 4), sameGapMm: 150.0);
+                    AddIfValid(slots, shelves, 1, sameGapMm: 100.0);
                     break;
                 }
 
                 case RoomFunctionalRole.Dishwashing:
                 {
-                    slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = areaM2 >= 14.0 ? 2 : 1 });
+                    slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = areaM2 >= 14.0 ? 2 : 1, SameSlotGapMm = 80.0 });
                     if (!string.Equals(primaryPath, dishwasher, StringComparison.OrdinalIgnoreCase))
                     {
-                        AddIfValid(slots, dishwasher, areaM2 >= 16.0 ? 2 : 1);
+                        AddIfValid(slots, dishwasher, areaM2 >= 16.0 ? 2 : 1, sameGapMm: 80.0);
                     }
-                    AddIfValid(slots, shelves, ClampInt((int)Math.Floor(areaM2 / 6.0), 1, 3));
-                    AddIfValid(slots, desk, 1);
+                    AddIfValid(slots, shelves, ClampInt((int)Math.Floor(areaM2 / 6.0), 1, 3), sameGapMm: 100.0);
+                    AddIfValid(slots, desk, 1, sameGapMm: 120.0);
                     break;
                 }
 
@@ -907,16 +1132,16 @@ namespace RevitViewPlacer
                 {
                     if (ContainsAny(normName, "холодильн", "морозильн", "охлаждаем"))
                     {
-                        AddIfValid(slots, freezer ?? fridgeComm, ClampInt((int)Math.Floor(areaM2 / 6.0), 1, 3));
-                        slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = ClampInt((int)Math.Floor(areaM2 / 4.0), 1, 6) });
+                        AddIfValid(slots, freezer ?? fridgeComm, ClampInt((int)Math.Floor(areaM2 / 6.0), 1, 3), sameGapMm: 120.0);
+                        slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = ClampInt((int)Math.Floor(areaM2 / 4.0), 1, 6), SameSlotGapMm = 100.0 });
                     }
                     else
                     {
                         int rackCount = ClampInt((int)Math.Floor(areaM2 / 2.8), 2, 12);
-                        slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = rackCount });
-                        if (ContainsAny(normName, "убороч", "куи"))
+                        slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = rackCount, SameSlotGapMm = 100.0 });
+                        if (ContainsAny(normName, "убороч") || HasWholeToken(normName, "куи", "пуи"))
                         {
-                            AddIfValid(slots, kitchenSinkCab ?? sinkVanity, 1);
+                            AddIfValid(slots, kitchenSinkCab ?? sinkVanity, 1, sameGapMm: 150.0);
                         }
                     }
                     break;
@@ -925,18 +1150,18 @@ namespace RevitViewPlacer
                 case RoomFunctionalRole.LaundryRoom:
                 {
                     int washers = ClampInt((int)Math.Floor(areaM2 / 6.0), 1, 3);
-                    slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = washers });
-                    AddIfValid(slots, dryer, Math.Max(1, washers - 1));
-                    AddIfValid(slots, kitchenSinkCab, 1);
-                    AddIfValid(slots, shelves, 2);
+                    slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = washers, SameSlotGapMm = 100.0 });
+                    AddIfValid(slots, dryer, Math.Max(1, washers - 1), sameGapMm: 100.0);
+                    AddIfValid(slots, kitchenSinkCab, 1, sameGapMm: 100.0);
+                    AddIfValid(slots, shelves, 2, sameGapMm: 100.0);
                     break;
                 }
 
                 case RoomFunctionalRole.LockerWardrobe:
                 {
                     int cabCount = ClampInt((int)Math.Floor(areaM2 / 2.8), 2, 10);
-                    slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = cabCount });
-                    AddIfValid(slots, bench, ClampInt((int)Math.Floor(areaM2 / 6.0), 1, 4));
+                    slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = cabCount, SameSlotGapMm = 60.0 });
+                    AddIfValid(slots, bench, ClampInt((int)Math.Floor(areaM2 / 6.0), 1, 4), sameGapMm: 300.0);
                     break;
                 }
 
@@ -948,11 +1173,12 @@ namespace RevitViewPlacer
                     {
                         FamilyPath = primaryPath,
                         TargetCount = desksCount,
+                        SameSlotGapMm = 450.0,
                         CompanionInFrontPath = chairOffice,
                         CompanionDistanceMm = 650.0,
                         CompanionFaceParent = true
                     });
-                    AddIfValid(slots, filingCab ?? wardrobe, ClampInt((int)Math.Ceiling(desksCount * 0.6), 1, 4));
+                    AddIfValid(slots, filingCab ?? wardrobe, ClampInt((int)Math.Ceiling(desksCount * 0.6), 1, 4), sameGapMm: 80.0);
                     if (areaM2 >= 14.0 && (singleExec || ContainsAny(normName, "приемн", "ресепш", "персонал")))
                     {
                         AddIfValid(slots, sofa, 1, coffeeTable, 800.0);
@@ -991,11 +1217,12 @@ namespace RevitViewPlacer
                     {
                         FamilyPath = primaryPath,
                         TargetCount = sofas,
+                        SameSlotGapMm = 500.0,
                         CompanionInFrontPath = coffeeTable,
                         CompanionDistanceMm = 850.0,
                         CompanionFaceParent = true
                     });
-                    AddIfValid(slots, armchair, ClampInt((int)Math.Floor(areaM2 / 12.0), 1, 4));
+                    AddIfValid(slots, armchair, ClampInt((int)Math.Floor(areaM2 / 12.0), 1, 4), sameGapMm: 350.0);
                     if (ContainsAny(normName, "гостин", "отдых"))
                     {
                         AddIfValid(slots, tvUnit, 1);
@@ -1005,18 +1232,45 @@ namespace RevitViewPlacer
 
                 case RoomFunctionalRole.BathroomWC:
                 {
-                    if (normName.Contains("умывальн"))
+                    if (restroomSubMode == RestroomSubMode.ToiletStallOnly)
                     {
-                        AddIfValid(slots, sinkVanity ?? primaryPath, ClampInt((int)Math.Floor(areaM2 / 2.5), 1, 5));
+                        // Индивидуальная кабинка С/У (1.7 - 3.8 м²) — 1 унитаз строго у дальней от двери стены
+                        string wcPath = toilet3d ?? primaryPath;
+                        slots.Add(new RoomKitSlot
+                        {
+                            FamilyPath = wcPath,
+                            TargetCount = 1,
+                            WallBackGapMm = 20.0
+                        });
+                    }
+                    else if (restroomSubMode == RestroomSubMode.WashroomSinksOnly || normName.Contains("умывальн"))
+                    {
+                        // Общая зона С/У М / С/У Ж перед кабинками — аккуратный ряд раковин (без открытых унитазов в проходе!)
+                        string sinkPath = sinkVanity ?? primaryPath;
+                        int sinkCount = ClampInt((int)Math.Floor(areaM2 / 3.0), 2, 5);
+                        slots.Add(new RoomKitSlot
+                        {
+                            FamilyPath = sinkPath,
+                            TargetCount = sinkCount,
+                            SameSlotGapMm = 280.0,
+                            WallBackGapMm = 15.0
+                        });
                     }
                     else
                     {
-                        int wcCount = areaM2 < 6.0 ? 1 : ClampInt((int)Math.Floor(areaM2 / 3.8), 2, 5);
-                        int sinkCount = areaM2 < 6.0 ? 1 : ClampInt((int)Math.Floor(areaM2 / 4.8), 1, 4);
-                        slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = wcCount });
+                        // Автономный санузел (унитаз + раковина)
+                        int wcCount = areaM2 < 6.5 ? 1 : ClampInt((int)Math.Floor(areaM2 / 4.0), 2, 4);
+                        int sinkCount = areaM2 < 6.5 ? 1 : ClampInt((int)Math.Floor(areaM2 / 4.8), 1, 4);
+                        slots.Add(new RoomKitSlot
+                        {
+                            FamilyPath = primaryPath,
+                            TargetCount = wcCount,
+                            SameSlotGapMm = 350.0,
+                            WallBackGapMm = 20.0
+                        });
                         if (!string.Equals(primaryPath, sinkVanity, StringComparison.OrdinalIgnoreCase))
                         {
-                            AddIfValid(slots, sinkVanity, sinkCount);
+                            AddIfValid(slots, sinkVanity, sinkCount, sameGapMm: 280.0, wallBackGapMm: 15.0);
                         }
                     }
                     break;
@@ -1024,17 +1278,17 @@ namespace RevitViewPlacer
 
                 case RoomFunctionalRole.BathroomFull:
                 {
-                    slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = 1 });
-                    AddIfValid(slots, toilet3d, 1);
-                    AddIfValid(slots, sinkVanity, 1);
+                    slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = 1, WallBackGapMm = 20.0 });
+                    AddIfValid(slots, toilet3d, 1, wallBackGapMm: 20.0);
+                    AddIfValid(slots, sinkVanity, 1, wallBackGapMm: 15.0);
                     break;
                 }
 
                 case RoomFunctionalRole.ShowerRoom:
                 {
                     int showers = areaM2 < 5.5 ? 1 : ClampInt((int)Math.Floor(areaM2 / 4.0), 1, 6);
-                    slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = showers });
-                    AddIfValid(slots, sinkVanity, 1);
+                    slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = showers, SameSlotGapMm = 200.0, WallBackGapMm = 20.0 });
+                    AddIfValid(slots, sinkVanity, 1, wallBackGapMm: 15.0);
                     if (areaM2 >= 6.5)
                     {
                         AddIfValid(slots, bench, 1);
@@ -1045,10 +1299,10 @@ namespace RevitViewPlacer
                 case RoomFunctionalRole.MedicalRoom:
                 {
                     int beds = areaM2 >= 18.0 ? 2 : 1;
-                    slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = beds });
+                    slots.Add(new RoomKitSlot { FamilyPath = primaryPath, TargetCount = beds, SameSlotGapMm = 900.0 });
                     AddIfValid(slots, desk, 1, chairOffice, 650.0);
                     AddIfValid(slots, wardrobe ?? filingCab, 1);
-                    AddIfValid(slots, sinkVanity, 1);
+                    AddIfValid(slots, sinkVanity, 1, wallBackGapMm: 15.0);
                     break;
                 }
 
@@ -1067,7 +1321,9 @@ namespace RevitViewPlacer
             string? path,
             int count,
             string? companionPath = null,
-            double companionDistMm = 650.0)
+            double companionDistMm = 650.0,
+            double sameGapMm = 250.0,
+            double wallBackGapMm = 30.0)
         {
             if (string.IsNullOrWhiteSpace(path) || count <= 0 || !File.Exists(path))
             {
@@ -1078,6 +1334,8 @@ namespace RevitViewPlacer
             {
                 FamilyPath = path,
                 TargetCount = count,
+                SameSlotGapMm = sameGapMm,
+                WallBackGapMm = wallBackGapMm,
                 CompanionInFrontPath = !string.IsNullOrWhiteSpace(companionPath) && File.Exists(companionPath) ? companionPath : null,
                 CompanionDistanceMm = companionDistMm,
                 CompanionFaceParent = true
@@ -1106,12 +1364,23 @@ namespace RevitViewPlacer
 
             List<FurnitureFamilyEntry> scannedFamilies = ScanLibraryFolders(config.LibraryFolders);
             Dictionary<string, FamilySymbol?> symbolCache = new(StringComparer.OrdinalIgnoreCase);
-            Dictionary<ElementId, List<XYZ>> roomDoorsMap = CollectDoorsPerRoom(doc);
+
+            // Подготавливаем реальные комнаты для анализа топологии санузлов и сбора дверей
+            var allRoomElements = new List<(Room Room, double AreaM2, RoomFunctionalRole Role)>();
+            foreach (RoomFurnishPlanItem pi in planItems)
+            {
+                if (doc.GetElement(pi.RoomId) is Room r && r.Area > 0.001)
+                {
+                    allRoomElements.Add((r, pi.AreaM2, pi.Role));
+                }
+            }
+
+            Dictionary<ElementId, RestroomSubMode> restroomModes = AnalyzeRestroomSubModes(doc, allRoomElements);
+            List<(XYZ Point, ElementId LevelId, ElementId? FromId, ElementId? ToId)> allDoors = CollectAllDoorInfos(doc);
             List<(XYZ Center, double RadiusFt, ElementId LevelId)> columns = CollectColumns(doc);
 
             double doorClearanceFt = config.DoorClearanceMm * MmToFeet;
             double baseGridSpacingFt = Math.Max(1200.0, config.GridSpacingMm) * MmToFeet;
-            double wallGapFt = Math.Max(100.0, config.WallItemGapMm) * MmToFeet;
 
             foreach (RoomFurnishPlanItem item in planItems.Where(p => p.IsSelected && p.Role != RoomFunctionalRole.Skip))
             {
@@ -1140,11 +1409,16 @@ namespace RevitViewPlacer
                     continue;
                 }
 
-                List<XYZ> doorPoints = roomDoorsMap.TryGetValue(room.Id, out List<XYZ>? dPts) ? dPts : [];
+                // Собираем все двери этой комнаты (как по свойствам FromRoom/ToRoom, так и по геометрическому примыканию к стенам!)
+                List<XYZ> doorPoints = GetDoorsForRoom(room, polygon, allDoors);
                 List<(XYZ Center, double RadiusFt)> levelColumns = columns
                     .Where(c => c.LevelId == level.Id || c.LevelId == ElementId.InvalidElementId)
                     .Select(c => (c.Center, c.RadiusFt))
                     .ToList();
+
+                RestroomSubMode subMode = restroomModes.TryGetValue(room.Id, out RestroomSubMode sm)
+                    ? sm
+                    : RestroomSubMode.StandardWC;
 
                 List<RoomKitSlot> kitSlots = BuildKitSlotsForRoom(
                     item.Role,
@@ -1153,13 +1427,15 @@ namespace RevitViewPlacer
                     item.Strategy,
                     item.SelectedFamilyPath,
                     item.UseFullKit,
-                    scannedFamilies);
+                    scannedFamilies,
+                    subMode);
 
                 List<PlacedBox2D> placedBoxes = [];
                 int placedInRoom = 0;
 
-                foreach (RoomKitSlot slot in kitSlots)
+                for (int slotIdx = 0; slotIdx < kitSlots.Count; slotIdx++)
                 {
+                    RoomKitSlot slot = kitSlots[slotIdx];
                     FamilySymbol? symbol = GetOrLoadActivatedSymbol(doc, slot.FamilyPath, symbolCache, warnings);
                     if (symbol == null)
                     {
@@ -1178,7 +1454,7 @@ namespace RevitViewPlacer
                     {
                         placedInRoom += PlaceCenterSingleInRoom(
                             doc, level, symbol, room, polygon, doorPoints, levelColumns, placedBoxes,
-                            doorClearanceFt, wFt, dFt, warnings);
+                            doorClearanceFt, wFt, dFt, slotIdx, warnings);
                     }
                     else if (slot.PlaceInCenterGrid)
                     {
@@ -1188,14 +1464,15 @@ namespace RevitViewPlacer
 
                         placedInRoom += PlaceCenterGridInRoom(
                             doc, level, symbol, polygon, doorPoints, levelColumns, placedBoxes,
-                            effSpacingFt, doorClearanceFt, wFt, dFt, slot.TargetCount, warnings);
+                            effSpacingFt, doorClearanceFt, wFt, dFt, slot.TargetCount, slotIdx, warnings);
                     }
                     else
                     {
                         placedInRoom += PlaceSlotAlongWalls(
                             doc, level, symbol, companionSym, slot.CompanionDistanceMm * MmToFeet, slot.CompanionFaceParent,
                             polygon, wallSegments, doorPoints, levelColumns, placedBoxes,
-                            doorClearanceFt, wallGapFt, wFt, dFt, slot.TargetCount, warnings);
+                            item.AreaM2, doorClearanceFt, slot.SameSlotGapMm * MmToFeet, slot.WallBackGapMm * MmToFeet,
+                            wFt, dFt, slot.TargetCount, slotIdx, warnings);
                     }
                 }
 
@@ -1308,9 +1585,28 @@ namespace RevitViewPlacer
 
         private static (double WidthFt, double DepthFt) EstimateSymbolFootprintFt(FamilySymbol symbol)
         {
-            // 1. Сначала пробуем считать точные параметры типоразмера (Ширина/Длина и Глубина/Диаметр)
-            double paramW = ReadDoubleParamFt(symbol, "Ширина", "Длина", "Width", "Length", "Диаметр", "Diameter");
-            double paramD = ReadDoubleParamFt(symbol, "Глубина", "Depth", "Диаметр", "Diameter");
+            // 1. В редакторе семейств Revit ось X — вдоль стены (Слева-Справа), ось Y — глубина от стены в комнату (Сзади-Спереди)
+            try
+            {
+                BoundingBoxXYZ? bb = symbol.get_BoundingBox(null);
+                if (bb != null)
+                {
+                    double w = Math.Abs(bb.Max.X - bb.Min.X);
+                    double d = Math.Abs(bb.Max.Y - bb.Min.Y);
+                    if (w > 0.35 && d > 0.35 && w < 25.0 && d < 25.0)
+                    {
+                        return (w, d);
+                    }
+                }
+            }
+            catch
+            {
+                // Переходим к параметрам типоразмера
+            }
+
+            // 2. Fallback по параметрам типоразмера
+            double paramW = ReadDoubleParamFt(symbol, "Ширина", "Width", "Диаметр", "Diameter");
+            double paramD = ReadDoubleParamFt(symbol, "Глубина", "Длина", "Depth", "Length", "Диаметр", "Diameter");
             if (paramW <= 0.05)
             {
                 Parameter? bw = symbol.get_Parameter(BuiltInParameter.FURNITURE_WIDTH);
@@ -1322,33 +1618,13 @@ namespace RevitViewPlacer
                 if (bd != null && bd.StorageType == StorageType.Double) paramD = bd.AsDouble();
             }
 
-            if (paramW > 0.4 && paramW < 25.0 && paramD > 0.4 && paramD < 25.0)
+            if (paramW > 0.35 && paramW < 25.0 && paramD > 0.35 && paramD < 25.0)
             {
                 return (paramW, paramD);
             }
 
-            // 2. Fallback: BoundingBox типоразмера
-            try
-            {
-                BoundingBoxXYZ? bb = symbol.get_BoundingBox(null);
-                if (bb != null)
-                {
-                    double w = Math.Abs(bb.Max.X - bb.Min.X);
-                    double d = Math.Abs(bb.Max.Y - bb.Min.Y);
-                    if (w > 0.4 && d > 0.4 && w < 25.0 && d < 25.0)
-                    {
-                        return (w, d);
-                    }
-                }
-            }
-            catch
-            {
-                // Переходим к эвристике по имени
-            }
-
-            // 3. Fallback: типичные габариты мебели по названию
             string name = NormalizeRoomName(symbol.FamilyName);
-            if (ContainsAny(name, "кровать", "bed")) return (1100 * MmToFeet, 2050 * MmToFeet);
+            if (ContainsAny(name, "кровать", "bed")) return (1050 * MmToFeet, 2050 * MmToFeet);
             if (ContainsAny(name, "диван", "sofa")) return (2000 * MmToFeet, 900 * MmToFeet);
             if (ContainsAny(name, "кресло-oonyu", "кресло")) return (800 * MmToFeet, 800 * MmToFeet);
             if (ContainsAny(name, "обеденный круглый со стульями")) return (1800 * MmToFeet, 1800 * MmToFeet);
@@ -1360,10 +1636,10 @@ namespace RevitViewPlacer
             if (ContainsAny(name, "стеллаж")) return (1200 * MmToFeet, 500 * MmToFeet);
             if (ContainsAny(name, "шкафчики входные", "высокий шкаф", "картотека", "комод", "шкаф")) return (1000 * MmToFeet, 550 * MmToFeet);
             if (ContainsAny(name, "ванна")) return (1700 * MmToFeet, 750 * MmToFeet);
-            if (ContainsAny(name, "душев")) return (950 * MmToFeet, 950 * MmToFeet);
-            if (ContainsAny(name, "туалет", "унитаз", "раковина")) return (650 * MmToFeet, 650 * MmToFeet);
+            if (ContainsAny(name, "душев")) return (900 * MmToFeet, 900 * MmToFeet);
+            if (ContainsAny(name, "туалет", "унитаз", "раковина")) return (550 * MmToFeet, 680 * MmToFeet);
             if (ContainsAny(name, "плита", "холодильник", "морозильн", "посудомо", "мойка", "сушилка")) return (850 * MmToFeet, 750 * MmToFeet);
-            return (950 * MmToFeet, 750 * MmToFeet);
+            return (900 * MmToFeet, 700 * MmToFeet);
         }
 
         private static double ReadDoubleParamFt(Element elem, params string[] names)
@@ -1383,10 +1659,20 @@ namespace RevitViewPlacer
             return 0.0;
         }
 
-        private static Dictionary<ElementId, List<XYZ>> CollectDoorsPerRoom(Document doc)
+        private static XYZ? GetDoorPoint(FamilyInstance door)
         {
-            Dictionary<ElementId, List<XYZ>> map = [];
+            XYZ? pt = (door.Location as LocationPoint)?.Point;
+            if (pt == null)
+            {
+                BoundingBoxXYZ? bb = door.get_BoundingBox(null);
+                if (bb != null) pt = (bb.Min + bb.Max) * 0.5;
+            }
+            return pt != null ? new XYZ(pt.X, pt.Y, 0.0) : null;
+        }
 
+        private static List<(XYZ Point, ElementId LevelId, ElementId? FromId, ElementId? ToId)> CollectAllDoorInfos(Document doc)
+        {
+            List<(XYZ Point, ElementId LevelId, ElementId? FromId, ElementId? ToId)> result = [];
             List<FamilyInstance> doors = new FilteredElementCollector(doc)
                 .OfCategory(BuiltInCategory.OST_Doors)
                 .WhereElementIsNotElementType()
@@ -1395,40 +1681,39 @@ namespace RevitViewPlacer
 
             foreach (FamilyInstance door in doors)
             {
-                XYZ? pt = (door.Location as LocationPoint)?.Point;
-                if (pt == null)
-                {
-                    BoundingBoxXYZ? bb = door.get_BoundingBox(null);
-                    if (bb != null) pt = (bb.Min + bb.Max) * 0.5;
-                }
-
+                XYZ? pt = GetDoorPoint(door);
                 if (pt == null)
                 {
                     continue;
                 }
 
-                if (door.FromRoom != null)
-                {
-                    if (!map.TryGetValue(door.FromRoom.Id, out List<XYZ>? list))
-                    {
-                        list = [];
-                        map[door.FromRoom.Id] = list;
-                    }
-                    list.Add(pt);
-                }
+                result.Add((pt, door.LevelId, door.FromRoom?.Id, door.ToRoom?.Id));
+            }
 
-                if (door.ToRoom != null)
+            return result;
+        }
+
+        private static List<XYZ> GetDoorsForRoom(
+            Room room,
+            List<XYZ> polygon,
+            List<(XYZ Point, ElementId LevelId, ElementId? FromId, ElementId? ToId)> allDoors)
+        {
+            List<XYZ> pts = [];
+            double maxEdgeDistFt = 480.0 * MmToFeet;
+
+            foreach (var d in allDoors)
+            {
+                bool matchesId = d.FromId == room.Id || d.ToId == room.Id;
+                bool matchesGeom = (d.LevelId == room.LevelId || d.LevelId == ElementId.InvalidElementId) &&
+                                   DistanceToPolygonEdges(d.Point, polygon) <= maxEdgeDistFt;
+
+                if (matchesId || matchesGeom)
                 {
-                    if (!map.TryGetValue(door.ToRoom.Id, out List<XYZ>? list))
-                    {
-                        list = [];
-                        map[door.ToRoom.Id] = list;
-                    }
-                    list.Add(pt);
+                    pts.Add(d.Point);
                 }
             }
 
-            return map;
+            return pts;
         }
 
         private static List<(XYZ Center, double RadiusFt, ElementId LevelId)> CollectColumns(Document doc)
@@ -1511,90 +1796,152 @@ namespace RevitViewPlacer
             List<XYZ> doorPoints,
             List<(XYZ Center, double RadiusFt)> columns,
             List<PlacedBox2D> placedBoxes,
+            double roomAreaM2,
             double doorClearanceFt,
-            double wallGapFt,
+            double sameSlotGapFt,
+            double wallBackGapFt,
             double itemWidthFt,
             double itemDepthFt,
             int targetCount,
+            int slotIndex,
             List<string> warnings)
         {
-            List<WallSegmentInfo> sortedSegs = wallSegments
-                .Where(s => s.Length >= itemWidthFt + (250.0 * MmToFeet))
-                .OrderByDescending(s => s.Length)
-                .ToList();
+            bool isCompactRoom = roomAreaM2 <= 4.5;
+            double cornerMarginFt = (isCompactRoom ? 100.0 : 200.0) * MmToFeet;
+            double minReqWallLen = itemWidthFt + (cornerMarginFt * 1.5);
 
-            double cornerMarginFt = 220.0 * MmToFeet;
-            double stepFt = Math.Max(0.8, itemWidthFt + wallGapFt);
-            double insetFt = (itemDepthFt * 0.5) + (60.0 * MmToFeet);
-            double padFt = 120.0 * MmToFeet;
-            int placed = 0;
-
-            (double compWFt, double compDFt) = companionSym != null
-                ? EstimateSymbolFootprintFt(companionSym)
-                : (0.0, 0.0);
-
-            foreach (WallSegmentInfo seg in sortedSegs)
+            // Оцениваем стены: в компактных помещениях (кабинках С/У) приоритет отдаём стене без двери, расположенной напротив входа!
+            var scoredWalls = new List<(WallSegmentInfo Seg, XYZ Dir, XYZ Inward, bool HasDoor, double Score)>();
+            foreach (WallSegmentInfo seg in wallSegments)
             {
-                if (placed >= targetCount)
+                if (seg.Length < minReqWallLen)
                 {
-                    break;
+                    continue;
                 }
 
                 XYZ dir = (seg.End - seg.Start).Normalize();
                 XYZ norm1 = new XYZ(-dir.Y, dir.X, 0.0);
                 XYZ norm2 = new XYZ(dir.Y, -dir.X, 0.0);
                 XYZ mid = (seg.Start + seg.End) * 0.5;
-                XYZ inwardNormal = IsPointInPolygon(mid + norm1 * 0.4, polygon) ? norm1 : norm2;
+                XYZ inward = IsPointInPolygon(mid + norm1 * 0.35, polygon) ? norm1 : norm2;
 
-                double usableStart = Math.Min(seg.Length * 0.5, cornerMarginFt + (itemWidthFt * 0.5));
-                double usableEnd = Math.Max(usableStart, seg.Length - cornerMarginFt - (itemWidthFt * 0.5));
+                bool hasDoorOnSeg = doorPoints.Any(dp => PointToSegmentDistance2D(dp, seg.Start, seg.End) < (420.0 * MmToFeet));
 
-                for (double dist = usableStart; dist <= usableEnd + 1e-4 && placed < targetCount; dist += stepFt)
+                double score = seg.Length;
+                if (hasDoorOnSeg)
                 {
-                    XYZ wallPt = seg.Start + dir * dist;
-                    XYZ candidate = wallPt + inwardNormal * insetFt;
-
-                    PlacedBox2D box = new PlacedBox2D
+                    score -= isCompactRoom ? 50.0 : 4.0;
+                }
+                else if (isCompactRoom && doorPoints.Count > 0)
+                {
+                    XYZ toDoor = doorPoints[0] - mid;
+                    XYZ toDoor2D = new XYZ(toDoor.X, toDoor.Y, 0.0);
+                    if (!toDoor2D.IsZeroLength())
                     {
-                        Center = candidate,
-                        AxisAlong = dir,
-                        AxisInward = inwardNormal,
-                        HalfWidth = itemWidthFt * 0.5,
-                        HalfDepth = itemDepthFt * 0.5
-                    };
-
-                    if (!IsBoxInsideRoomAndClear(box, polygon, doorPoints, columns, placedBoxes, doorClearanceFt, padFt))
-                    {
-                        continue;
+                        double facingDoorDot = toDoor2D.Normalize().DotProduct(inward);
+                        score += facingDoorDot * 15.0;
                     }
+                }
 
-                    if (!TryPlaceAndOrientInstance(doc, level, symbol, candidate, wallPt, seg.HostWall, inwardNormal, warnings))
+                scoredWalls.Add((seg, dir, inward, hasDoorOnSeg, score));
+            }
+
+            scoredWalls = scoredWalls.OrderByDescending(w => w.Score).ToList();
+
+            double crossSlotPadFt = 110.0 * MmToFeet;
+            int placed = 0;
+
+            (double compWFt, double compDFt) = companionSym != null
+                ? EstimateSymbolFootprintFt(companionSym)
+                : (0.0, 0.0);
+
+            foreach (var w in scoredWalls)
+            {
+                if (placed >= targetCount)
+                {
+                    break;
+                }
+
+                // В маленькой кабинке С/У никогда не ставим прибор прямо на стену с дверью
+                if (isCompactRoom && w.HasDoor)
+                {
+                    continue;
+                }
+
+                // В маленькой кабинке (1.7 - 4.5 м²) на стене напротив двери достаточно 380 мм от точки двери до центра прибора
+                double effDoorClearFt = (isCompactRoom && !w.HasDoor)
+                    ? Math.Min(doorClearanceFt, 380.0 * MmToFeet)
+                    : doorClearanceFt;
+
+                double usableStart = Math.Min(w.Seg.Length * 0.5, cornerMarginFt + (itemWidthFt * 0.5));
+                double usableEnd = Math.Max(usableStart, w.Seg.Length - cornerMarginFt - (itemWidthFt * 0.5));
+
+                List<double> candidateDists = GenerateSymmetricalWallCandidates(
+                    usableStart, usableEnd, itemWidthFt + sameSlotGapFt, targetCount - placed);
+
+                foreach (double dist in candidateDists)
+                {
+                    if (placed >= targetCount)
                     {
                         break;
                     }
 
-                    placedBoxes.Add(box);
+                    XYZ wallPt = w.Seg.Start + w.Dir * dist;
+                    XYZ initCenter = wallPt + w.Inward * ((itemDepthFt * 0.5) + wallBackGapFt);
+
+                    PlacedBox2D estBox = new PlacedBox2D
+                    {
+                        Center = initCenter,
+                        AxisAlong = w.Dir,
+                        AxisInward = w.Inward,
+                        HalfWidth = itemWidthFt * 0.5,
+                        HalfDepth = itemDepthFt * 0.5,
+                        SlotIndex = slotIndex,
+                        SameSlotGapFt = sameSlotGapFt
+                    };
+
+                    if (!IsBoxInsideRoomAndClear(estBox, polygon, doorPoints, columns, placedBoxes, effDoorClearFt, crossSlotPadFt))
+                    {
+                        continue;
+                    }
+
+                    if (!TryPlaceAndSnapInstance(
+                            doc, level, symbol, initCenter, wallPt, w.Dir, w.Inward, wallBackGapFt,
+                            w.Seg.HostWall, snapToWall: true, slotIndex, sameSlotGapFt,
+                            polygon, doorPoints, columns, placedBoxes, effDoorClearFt, crossSlotPadFt,
+                            warnings, out PlacedBox2D actualBox))
+                    {
+                        continue;
+                    }
+
+                    placedBoxes.Add(actualBox);
                     placed++;
 
-                    // Размещаем парный элемент перед основным (например, рабочее кресло перед столом или столик перед диваном)
+                    // Размещаем парный элемент напротив (например, рабочее кресло перед столом или кофейный столик перед диваном)
                     if (companionSym != null)
                     {
-                        XYZ compPt = candidate + inwardNormal * ((itemDepthFt * 0.5) + companionDistFt);
-                        XYZ compFacing = companionFaceParent ? -inwardNormal : inwardNormal;
-                        PlacedBox2D compBox = new PlacedBox2D
+                        XYZ compPt = actualBox.Center + w.Inward * (actualBox.HalfDepth + companionDistFt);
+                        XYZ compFacing = companionFaceParent ? -w.Inward : w.Inward;
+                        PlacedBox2D compEst = new PlacedBox2D
                         {
                             Center = compPt,
-                            AxisAlong = dir,
-                            AxisInward = inwardNormal,
+                            AxisAlong = w.Dir,
+                            AxisInward = w.Inward,
                             HalfWidth = compWFt * 0.5,
-                            HalfDepth = compDFt * 0.5
+                            HalfDepth = compDFt * 0.5,
+                            SlotIndex = slotIndex + 1000,
+                            SameSlotGapFt = 150.0 * MmToFeet
                         };
 
-                        if (IsBoxInsideRoomAndClear(compBox, polygon, doorPoints, columns, placedBoxes, doorClearanceFt * 0.85, 60.0 * MmToFeet))
+                        if (IsBoxInsideRoomAndClear(compEst, polygon, doorPoints, columns, placedBoxes, effDoorClearFt * 0.85, 60.0 * MmToFeet))
                         {
-                            if (TryPlaceAndOrientInstance(doc, level, companionSym, compPt, compPt, null, compFacing, warnings))
+                            if (TryPlaceAndSnapInstance(
+                                    doc, level, companionSym, compPt, compPt, w.Dir, compFacing, 0.0,
+                                    null, snapToWall: false, slotIndex + 1000, 150.0 * MmToFeet,
+                                    polygon, doorPoints, columns, placedBoxes, effDoorClearFt * 0.85, 60.0 * MmToFeet,
+                                    warnings, out PlacedBox2D actualCompBox))
                             {
-                                placedBoxes.Add(compBox);
+                                placedBoxes.Add(actualCompBox);
                                 placed++;
                             }
                         }
@@ -1603,6 +1950,53 @@ namespace RevitViewPlacer
             }
 
             return placed;
+        }
+
+        /// <summary>
+        /// Генерирует позиции вдоль стены от центра наружу:
+        /// 1 прибор встанет ровно по оси стены, 2–3 прибора выстроятся симметрично относительно центра,
+        /// а дополнительные элементы комплекта (тумбы рядом с кроватью) аккуратно заполнят свободные места по бокам.
+        /// </summary>
+        private static List<double> GenerateSymmetricalWallCandidates(
+            double usableStart,
+            double usableEnd,
+            double preferredStepFt,
+            int remainingCount)
+        {
+            List<double> result = [];
+            double span = usableEnd - usableStart;
+            double mid = (usableStart + usableEnd) * 0.5;
+
+            if (span < 0.05)
+            {
+                result.Add(mid);
+                return result;
+            }
+
+            // Для чётного числа одинаковых приборов (2 раковины, 2 кровати) начинаем симметрично вокруг середины,
+            // затем добавляем плотную сетку от центра к краям на случай, если середина уже занята предыдущим слотом.
+            if (remainingCount >= 2 && remainingCount % 2 == 0 && preferredStepFt * (remainingCount - 1) <= span + 0.01)
+            {
+                int pairs = remainingCount / 2;
+                for (int p = 0; p < pairs; p++)
+                {
+                    double offset = preferredStepFt * (0.5 + p);
+                    if (mid - offset >= usableStart - 1e-4) result.Add(mid - offset);
+                    if (mid + offset <= usableEnd + 1e-4) result.Add(mid + offset);
+                }
+            }
+
+            result.Add(mid);
+            double fineStep = Math.Max(220.0 * MmToFeet, Math.Min(preferredStepFt * 0.5, 350.0 * MmToFeet));
+            for (double offset = fineStep; offset <= (span * 0.5) + 1e-4; offset += fineStep)
+            {
+                double left = mid - offset;
+                double right = mid + offset;
+                if (left >= usableStart - 1e-4) result.Add(left);
+                if (right <= usableEnd + 1e-4) result.Add(right);
+            }
+
+            return result;
         }
 
         private static int PlaceCenterGridInRoom(
@@ -1618,6 +2012,7 @@ namespace RevitViewPlacer
             double itemWidthFt,
             double itemDepthFt,
             int maxCount,
+            int slotIndex,
             List<string> warnings)
         {
             double minX = polygon.Min(p => p.X);
@@ -1639,26 +2034,32 @@ namespace RevitViewPlacer
                         continue;
                     }
 
-                    PlacedBox2D box = new PlacedBox2D
+                    PlacedBox2D estBox = new PlacedBox2D
                     {
                         Center = candidate,
                         AxisAlong = XYZ.BasisX,
                         AxisInward = XYZ.BasisY,
                         HalfWidth = itemWidthFt * 0.5,
-                        HalfDepth = itemDepthFt * 0.5
+                        HalfDepth = itemDepthFt * 0.5,
+                        SlotIndex = slotIndex,
+                        SameSlotGapFt = padFt
                     };
 
-                    if (!IsBoxInsideRoomAndClear(box, polygon, doorPoints, columns, placedBoxes, doorClearanceFt, padFt))
+                    if (!IsBoxInsideRoomAndClear(estBox, polygon, doorPoints, columns, placedBoxes, doorClearanceFt, padFt))
                     {
                         continue;
                     }
 
-                    if (!TryPlaceAndOrientInstance(doc, level, symbol, candidate, candidate, null, XYZ.BasisY, warnings))
+                    if (!TryPlaceAndSnapInstance(
+                            doc, level, symbol, candidate, candidate, XYZ.BasisX, new XYZ(0.0, -1.0, 0.0), 0.0,
+                            null, snapToWall: false, slotIndex, padFt,
+                            polygon, doorPoints, columns, placedBoxes, doorClearanceFt, padFt,
+                            warnings, out PlacedBox2D actualBox))
                     {
-                        return placed;
+                        continue;
                     }
 
-                    placedBoxes.Add(box);
+                    placedBoxes.Add(actualBox);
                     placed++;
                 }
             }
@@ -1678,6 +2079,7 @@ namespace RevitViewPlacer
             double doorClearanceFt,
             double itemWidthFt,
             double itemDepthFt,
+            int slotIndex,
             List<string> warnings)
         {
             XYZ center = room.Location is LocationPoint lp
@@ -1687,46 +2089,58 @@ namespace RevitViewPlacer
             double spanX = polygon.Max(p => p.X) - polygon.Min(p => p.X);
             double spanY = polygon.Max(p => p.Y) - polygon.Min(p => p.Y);
             XYZ along = spanX >= spanY ? XYZ.BasisX : XYZ.BasisY;
-            XYZ inward = spanX >= spanY ? XYZ.BasisY : new XYZ(-1.0, 0.0, 0.0);
+            XYZ inward = spanX >= spanY ? new XYZ(0.0, -1.0, 0.0) : XYZ.BasisX;
 
-            PlacedBox2D box = new PlacedBox2D
-            {
-                Center = center,
-                AxisAlong = along,
-                AxisInward = inward,
-                HalfWidth = itemWidthFt * 0.5,
-                HalfDepth = itemDepthFt * 0.5
-            };
-
-            if (!IsPointInPolygon(center, polygon) || IsNearAny(center, doorPoints, doorClearanceFt * 0.65) ||
-                IsNearColumn(box, columns))
+            if (!IsPointInPolygon(center, polygon))
             {
                 return 0;
             }
 
-            if (!TryPlaceAndOrientInstance(doc, level, symbol, center, center, null, inward, warnings))
+            if (!TryPlaceAndSnapInstance(
+                    doc, level, symbol, center, center, along, inward, 0.0,
+                    null, snapToWall: false, slotIndex, 200.0 * MmToFeet,
+                    polygon, doorPoints, columns, placedBoxes, doorClearanceFt * 0.65, 150.0 * MmToFeet,
+                    warnings, out PlacedBox2D actualBox))
             {
                 return 0;
             }
 
-            placedBoxes.Add(box);
+            placedBoxes.Add(actualBox);
             return 1;
         }
 
-        private static bool TryPlaceAndOrientInstance(
+        /// <summary>
+        /// Создаёт экземпляр семейства, поворачивает его лицевым фасадом (Спереди = -Y в редакторе семейств) внутрь помещения,
+        /// прижимает заднюю грань реального BoundingBox к стене с точным зазором wallBackGapFt и проверяет отсутствие коллизий.
+        /// </summary>
+        private static bool TryPlaceAndSnapInstance(
             Document doc,
             Level level,
             FamilySymbol symbol,
             XYZ locationXY,
             XYZ wallProjectionXY,
-            Wall? hostWall,
+            XYZ wallDir,
             XYZ targetFacingNormal,
-            List<string> warnings)
+            double wallBackGapFt,
+            Wall? hostWall,
+            bool snapToWall,
+            int slotIndex,
+            double sameSlotGapFt,
+            List<XYZ> polygon,
+            List<XYZ> doorPoints,
+            List<(XYZ Center, double RadiusFt)> columns,
+            List<PlacedBox2D> placedBoxes,
+            double doorClearanceFt,
+            double crossSlotPadFt,
+            List<string> warnings,
+            out PlacedBox2D finalBox)
         {
+            finalBox = default;
+            FamilyInstance? inst = null;
+
             try
             {
                 FamilyPlacementType placementType = symbol.Family.FamilyPlacementType;
-                FamilyInstance? inst = null;
 
                 if (placementType == FamilyPlacementType.OneLevelBasedHosted)
                 {
@@ -1743,43 +2157,143 @@ namespace RevitViewPlacer
                     XYZ pt = new XYZ(locationXY.X, locationXY.Y, level.Elevation);
                     inst = doc.Create.NewFamilyInstance(pt, symbol, level, StructuralType.NonStructural);
 
-                    XYZ? currentFacing = inst.FacingOrientation;
+                    // В стандартных шаблонах семейств Revit (Мебель, Сантехника, Шкафы, Оборудование)
+                    // опорная плоскость «Сзади» (стена) = +Y (0, +1, 0), а «Спереди» (фасад в комнату) = -Y (0, -1, 0).
                     XYZ targetDir = new XYZ(targetFacingNormal.X, targetFacingNormal.Y, 0.0);
-                    if (!targetDir.IsZeroLength() && currentFacing != null)
+                    if (!targetDir.IsZeroLength())
                     {
-                        XYZ cur2d = new XYZ(currentFacing.X, currentFacing.Y, 0.0);
-                        if (!cur2d.IsZeroLength())
+                        double angle = Math.Atan2(targetDir.Y, targetDir.X) + (Math.PI * 0.5);
+                        if (Math.Abs(angle) > 1e-4)
                         {
-                            double angle = Math.Atan2(targetDir.Y, targetDir.X) - Math.Atan2(cur2d.Y, cur2d.X);
-                            if (Math.Abs(angle) > 1e-4)
-                            {
-                                Line axis = Line.CreateBound(pt, pt + XYZ.BasisZ);
-                                ElementTransformUtils.RotateElement(doc, inst.Id, axis, angle);
-                            }
+                            Line axis = Line.CreateBound(pt, pt + XYZ.BasisZ);
+                            ElementTransformUtils.RotateElement(doc, inst.Id, axis, angle);
                         }
                     }
                 }
 
-                if (inst != null)
+                if (inst == null)
                 {
-                    Parameter? commentParam = inst.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS);
-                    if (commentParam != null && !commentParam.IsReadOnly)
-                    {
-                        commentParam.Set(PluginMarkerComment);
-                    }
-                    return true;
+                    return false;
                 }
+
+                BoundingBoxXYZ? bb = inst.get_BoundingBox(null);
+                if (bb == null)
+                {
+                    doc.Regenerate();
+                    bb = inst.get_BoundingBox(null);
+                }
+
+                if (bb != null)
+                {
+                    ReadOnlySpan<XYZ> corners =
+                    [
+                        new XYZ(bb.Min.X, bb.Min.Y, 0.0),
+                        new XYZ(bb.Min.X, bb.Max.Y, 0.0),
+                        new XYZ(bb.Max.X, bb.Min.Y, 0.0),
+                        new XYZ(bb.Max.X, bb.Max.Y, 0.0)
+                    ];
+
+                    XYZ inward = targetFacingNormal.IsZeroLength() ? XYZ.BasisY : new XYZ(targetFacingNormal.X, targetFacingNormal.Y, 0.0).Normalize();
+                    XYZ along = wallDir.IsZeroLength() ? new XYZ(inward.Y, -inward.X, 0.0) : new XYZ(wallDir.X, wallDir.Y, 0.0).Normalize();
+
+                    double minInward = double.MaxValue, maxInward = double.MinValue;
+                    double minAlong = double.MaxValue, maxAlong = double.MinValue;
+
+                    foreach (XYZ c in corners)
+                    {
+                        XYZ rel = c - wallProjectionXY;
+                        double pIn = rel.X * inward.X + rel.Y * inward.Y;
+                        double pAl = rel.X * along.X + rel.Y * along.Y;
+                        if (pIn < minInward) minInward = pIn;
+                        if (pIn > maxInward) maxInward = pIn;
+                        if (pAl < minAlong) minAlong = pAl;
+                        if (pAl > maxAlong) maxAlong = pAl;
+                    }
+
+                    double actualWidth = Math.Max(0.3, maxAlong - minAlong);
+                    double actualDepth = Math.Max(0.3, maxInward - minInward);
+
+                    if (snapToWall && placementType != FamilyPlacementType.OneLevelBasedHosted)
+                    {
+                        // Прижимаем реальную заднюю грань (бачок унитаза, край раковины, спинку кровати/шкафа) к стене
+                        double shiftInward = wallBackGapFt - minInward;
+                        double shiftAlong = -0.5 * (minAlong + maxAlong);
+                        XYZ shiftVec = inward * shiftInward + along * shiftAlong;
+                        if (shiftVec.GetLength() > 1e-3)
+                        {
+                            ElementTransformUtils.MoveElement(doc, inst.Id, shiftVec);
+                        }
+
+                        finalBox = new PlacedBox2D
+                        {
+                            Center = wallProjectionXY + inward * (wallBackGapFt + actualDepth * 0.5),
+                            AxisAlong = along,
+                            AxisInward = inward,
+                            HalfWidth = actualWidth * 0.5,
+                            HalfDepth = actualDepth * 0.5,
+                            SlotIndex = slotIndex,
+                            SameSlotGapFt = sameSlotGapFt
+                        };
+                    }
+                    else
+                    {
+                        XYZ bbCenter = new XYZ((bb.Min.X + bb.Max.X) * 0.5, (bb.Min.Y + bb.Max.Y) * 0.5, 0.0);
+                        finalBox = new PlacedBox2D
+                        {
+                            Center = bbCenter,
+                            AxisAlong = along,
+                            AxisInward = inward,
+                            HalfWidth = actualWidth * 0.5,
+                            HalfDepth = actualDepth * 0.5,
+                            SlotIndex = slotIndex,
+                            SameSlotGapFt = sameSlotGapFt
+                        };
+                    }
+
+                    // Проверяем реальные габариты после выравнивания к стене: если не поместилось в контур комнаты — аккуратно откатываем этот экземпляр
+                    if (!IsBoxInsideRoomAndClear(finalBox, polygon, doorPoints, columns, placedBoxes, doorClearanceFt, crossSlotPadFt))
+                    {
+                        doc.Delete(inst.Id);
+                        return false;
+                    }
+                }
+                else
+                {
+                    (double wFt, double dFt) = EstimateSymbolFootprintFt(symbol);
+                    finalBox = new PlacedBox2D
+                    {
+                        Center = locationXY,
+                        AxisAlong = wallDir,
+                        AxisInward = targetFacingNormal,
+                        HalfWidth = wFt * 0.5,
+                        HalfDepth = dFt * 0.5,
+                        SlotIndex = slotIndex,
+                        SameSlotGapFt = sameSlotGapFt
+                    };
+                }
+
+                Parameter? commentParam = inst.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS);
+                if (commentParam != null && !commentParam.IsReadOnly)
+                {
+                    commentParam.Set(PluginMarkerComment);
+                }
+
+                return true;
             }
             catch (Exception ex)
             {
-                string msg = $"Семейство '{symbol.FamilyName}' не удалось разместить без специальной основы ({ex.Message.Split('\n')[0]}).";
+                if (inst != null)
+                {
+                    try { doc.Delete(inst.Id); } catch { }
+                }
+
+                string msg = $"Семейство '{symbol.FamilyName}' пропущено ({ex.Message.Split('\n')[0]}).";
                 if (!warnings.Contains(msg))
                 {
                     warnings.Add(msg);
                 }
+                return false;
             }
-
-            return false;
         }
 
         private static bool IsBoxInsideRoomAndClear(
@@ -1789,16 +2303,15 @@ namespace RevitViewPlacer
             List<(XYZ Center, double RadiusFt)> columns,
             List<PlacedBox2D> placedBoxes,
             double doorClearanceFt,
-            double padFt)
+            double crossSlotPadFt)
         {
             if (!IsPointInPolygon(box.Center, polygon))
             {
                 return false;
             }
 
-            // Проверяем все 4 угла габарита мебели, чтобы углы не вылезали за дугообразные или косые стены
-            double hw = Math.Max(0.1, box.HalfWidth * 0.9);
-            double hd = Math.Max(0.1, box.HalfDepth * 0.9);
+            double hw = Math.Max(0.08, box.HalfWidth * 0.88);
+            double hd = Math.Max(0.08, box.HalfDepth * 0.88);
             XYZ c1 = box.Center + box.AxisAlong * hw + box.AxisInward * hd;
             XYZ c2 = box.Center - box.AxisAlong * hw + box.AxisInward * hd;
             XYZ c3 = box.Center + box.AxisAlong * hw - box.AxisInward * hd;
@@ -1822,7 +2335,11 @@ namespace RevitViewPlacer
 
             foreach (PlacedBox2D existing in placedBoxes)
             {
-                if (DoBoxesOverlap2D(box, existing, padFt))
+                double reqPad = box.SlotIndex == existing.SlotIndex
+                    ? Math.Max(crossSlotPadFt, box.SameSlotGapFt)
+                    : crossSlotPadFt;
+
+                if (DoBoxesOverlap2D(box, existing, reqPad))
                 {
                     return false;
                 }
