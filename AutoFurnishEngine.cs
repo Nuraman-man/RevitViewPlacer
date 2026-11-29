@@ -112,7 +112,8 @@ namespace RevitViewPlacer
                 @"C:\ProgramData\Autodesk\RVT 2026\Libraries\Russian\Russia\Шкафы",
                 @"C:\ProgramData\Autodesk\RVT 2026\Libraries\Russian\Russia\Сантехника",
                 @"C:\ProgramData\Autodesk\RVT 2026\Libraries\Russian\Russia\Оборудование",
-                @"C:\ProgramData\Autodesk\RVT 2026\Libraries\Russian\Russia\Система меблировки"
+                @"C:\ProgramData\Autodesk\RVT 2026\Libraries\Russian\Russia\Система меблировки",
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Documents", "RevitFamilies_Restaurant_Hostel")
             ];
 
             return candidates.Where(Directory.Exists).ToList();
