@@ -271,7 +271,7 @@ namespace RevitViewPlacer
         {
             List<ConstructionCallout> callouts = [];
 
-            // 1. Кровля (Кр-1) — по запросу пользователя временно оставляем ТОЛЬКО материалы крыши
+            // 1. Инверсионная кровля (Кр-1) — нормативный пирог по СП 17.13330 / СН РК (или из модели, если задан тип инверсионной кровли)
             ConstructionCallout? roofCallout = ExtractRoofCallout(doc);
             callouts.Add(roofCallout ?? GetDefaultRoofCallout());
 
@@ -284,10 +284,20 @@ namespace RevitViewPlacer
         {
             try
             {
+                // Берем слои из модели только если реально размещенная кровля явно настроена как инверсионная,
+                // чтобы базовые шаблонные крыши Revit не перезаписывали состав инверсионной кровли
+                HashSet<ElementId> placedRoofTypeIds = new FilteredElementCollector(doc)
+                    .OfCategory(BuiltInCategory.OST_Roofs)
+                    .WhereElementIsNotElementType()
+                    .Select(r => r.GetTypeId())
+                    .ToHashSet();
+
                 RoofType? roofType = new FilteredElementCollector(doc)
                     .OfClass(typeof(RoofType))
                     .Cast<RoofType>()
-                    .FirstOrDefault(rt => rt.GetCompoundStructure()?.LayerCount > 1);
+                    .FirstOrDefault(rt => placedRoofTypeIds.Contains(rt.Id) &&
+                                          rt.Name.Contains("инверсион", StringComparison.OrdinalIgnoreCase) &&
+                                          rt.GetCompoundStructure()?.LayerCount > 1);
 
                 if (roofType == null)
                 {
@@ -298,7 +308,7 @@ namespace RevitViewPlacer
                 List<LayerItem> layers = ParseCompoundStructureLayers(doc, cs);
                 if (layers.Count > 0)
                 {
-                    return new ConstructionCallout("Состав кровли", "Кр-1", layers);
+                    return new ConstructionCallout("Инверсионная кровля", "Кр-1", layers);
                 }
             }
             catch
@@ -416,17 +426,17 @@ namespace RevitViewPlacer
 
         private static ConstructionCallout GetDefaultRoofCallout()
         {
-            return new ConstructionCallout("Состав совмещенной кровли", "Кр-1",
+            return new ConstructionCallout("Инверсионная кровля", "Кр-1",
             [
-                new LayerItem(1, "Рулонная кровельная мембрана", 8.0),
-                new LayerItem(2, "Гидроизоляционная мембрана", 3.0),
-                new LayerItem(3, "Цементно-песчаная стяжка", 40.0),
-                new LayerItem(4, "Керамзитовый гравий (создание уклона)", 40.0),
-                new LayerItem(5, "Полиэтиленовая изоляционная мембрана", 1.0),
-                new LayerItem(6, "Теплоизоляция (минеральная вата, слой 1)", 100.0),
-                new LayerItem(7, "Теплоизоляция (минеральная вата, слой 2)", 140.0),
-                new LayerItem(8, "Пароизоляционная мембрана", 2.0),
-                new LayerItem(9, "Бетонная плита покрытия", 200.0)
+                new LayerItem(1, "Балласт — гравий мытый фр. 20–40 мм", 50.0),
+                new LayerItem(2, "Фильтрующий слой (геотекстиль)", 2.0),
+                new LayerItem(3, "Профилированная дренажная мембрана", 8.0),
+                new LayerItem(4, "Экструзионный пенополистирол (XPS)", 150.0),
+                new LayerItem(5, "Защитный слой (геотекстиль 300 г/м²)", 2.0),
+                new LayerItem(6, "Гидроизоляционная мембрана (2 слоя)", 8.0),
+                new LayerItem(7, "Цементно-песчаная стяжка с праймером", 40.0),
+                new LayerItem(8, "Керамзитобетон (уклонообразующий слой)", 80.0),
+                new LayerItem(9, "Железобетонная плита покрытия", 200.0)
             ]);
         }
 
@@ -496,6 +506,10 @@ namespace RevitViewPlacer
                                    text.Contains("Ведомость", StringComparison.OrdinalIgnoreCase) ||
                                    text.Contains("Конструкция", StringComparison.OrdinalIgnoreCase) ||
                                    text.Contains("Кр-1") || text.Contains("Пр-1") || text.Contains("П-1") ||
+                                   text.Contains("Инверсионная", StringComparison.OrdinalIgnoreCase) ||
+                                   text.Contains("Балласт", StringComparison.OrdinalIgnoreCase) ||
+                                   text.Contains("геотекстиль", StringComparison.OrdinalIgnoreCase) ||
+                                   text.Contains("пенополистирол", StringComparison.OrdinalIgnoreCase) ||
                                    text.Contains("мембрана", StringComparison.OrdinalIgnoreCase) ||
                                    text.Contains("стяжка", StringComparison.OrdinalIgnoreCase);
                         }

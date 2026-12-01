@@ -823,8 +823,8 @@ namespace RevitViewPlacer
                 TextNote ridgeNote = TextNote.Create(doc, view.Id, pRidgeText, ridgeText, noteOpts);
                 TagGostElement(ridgeNote, GostAnnotationComment);
 
-                // 2. Вторая отметка (труба / парапет) справа от конька (если габарит здания позволяет)
-                if (uMax - uMin > 30.0 * MmToFeet * 1000)
+                // 2. Вторая отметка (труба / парапет) справа от конька — только для фасадов, чтобы на разрезе не пересекать флажок кровли
+                if (view.ViewType != ViewType.Section && uMax - uMin > 30.0 * MmToFeet * 1000)
                 {
                     double uChimney = uMin + ((uMax - uMin) * 0.76);
                     double vChimney = vRoof - (0.8 / 0.3048); // чуть ниже конька
@@ -935,22 +935,22 @@ namespace RevitViewPlacer
                     TagGostElement(note, GostAnnotationComment);
                 }
 
-                // 2. Выносная «этажерка» пирога совмещенной кровли (ГОСТ 21.501-93)
+                // 2. Выносная «этажерка» пирога инверсионной кровли (СП 17.13330 / ГОСТ 21.501)
                 double uRoofFlag = uMin + ((uMax - uMin) * 0.58);
                 double vRoofFlag = (zBuildingMax - origin.Z) + (3.0 * scaleFt);
                 XYZ roofLeaderStart = origin + (uRoofFlag * rightDir) + ((zBuildingMax - origin.Z) * upDir);
 
                 (string Name, string Thickness)[] roofLayers =
                 [
-                    ("Рулонная кровельная мембрана", "– 8 мм"),
-                    ("Гидроизоляционная мембрана", "– 3 мм"),
-                    ("Цементно-песчаная стяжка", "– 40 мм"),
-                    ("Керамзитовый гравий (создание уклона)", "– 40 мм"),
-                    ("Полиэтиленовая изоляционная мембрана", "– 1 мм"),
-                    ("Теплоизоляция (минеральная вата, слой 1)", "– 100 мм"),
-                    ("Теплоизоляция (минеральная вата, слой 2)", "– 140 мм"),
-                    ("Пароизоляционная мембрана", "– 2 мм"),
-                    ("Бетонная плита покрытия", "– 200 мм")
+                    ("Балласт — гравий мытый фр. 20–40 мм", "– 50 мм"),
+                    ("Фильтрующий слой (геотекстиль)", "– 2 мм"),
+                    ("Профилированная дренажная мембрана", "– 8 мм"),
+                    ("Экструзионный пенополистирол (XPS)", "– 150 мм"),
+                    ("Защитный слой (геотекстиль 300 г/м²)", "– 2 мм"),
+                    ("Гидроизоляционная мембрана (2 слоя)", "– 8 мм"),
+                    ("Цементно-песчаная стяжка с праймером", "– 40 мм"),
+                    ("Керамзитобетон (уклонообразующий слой)", "– 80 мм"),
+                    ("Железобетонная плита покрытия", "– 200 мм")
                 ];
 
                 DrawGostFlagCallout(doc, view, origin, rightDir, upDir,
@@ -960,7 +960,9 @@ namespace RevitViewPlacer
                     scaleFt: scaleFt,
                     fontLayerId: fontLayerId,
                     thinStyle: thinStyle,
-                    arrowPointingUp: false);
+                    arrowPointingUp: false,
+                    headerTitle: "Инверсионная кровля (Кр-1)",
+                    fontHeaderId: fontMarkId);
 
                 // 3. Выносная «этажерка» пирога пола временно отключена по запросу пользователя ("оставь только материалы крыши на время")
                 // (При необходимости может быть снова включена)
@@ -985,13 +987,15 @@ namespace RevitViewPlacer
             double scaleFt,
             ElementId fontLayerId,
             GraphicsStyle? thinStyle,
-            bool arrowPointingUp)
+            bool arrowPointingUp,
+            string? headerTitle = null,
+            ElementId? fontHeaderId = null)
         {
             try
             {
                 if (layers == null || layers.Length == 0) return;
 
-                double totalWidthMm = 82.0; // 82 мм ширина флажка для свободного размещения длинных наименований
+                double totalWidthMm = 86.0; // 86 мм ширина флажка для свободного размещения наименований и толщин
                 double rowHeightMm = 4.4;   // 4.4 мм высота строки
                 double totalWidthFt = totalWidthMm * scaleFt;
                 double rowHeightFt = rowHeightMm * scaleFt;
@@ -1067,6 +1071,19 @@ namespace RevitViewPlacer
                 TagGostElement(topLine, GostAnnotationComment);
                 if (thinStyle != null) try { topLine.LineStyle = thinStyle; } catch { }
 
+                if (!string.IsNullOrWhiteSpace(headerTitle))
+                {
+                    ElementId hdrType = (fontHeaderId != null && fontHeaderId != ElementId.InvalidElementId) ? fontHeaderId : fontLayerId;
+                    TextNoteOptions hdrOpts = new TextNoteOptions
+                    {
+                        TypeId = hdrType,
+                        HorizontalAlignment = HorizontalTextAlignment.Left
+                    };
+                    XYZ pHdr = origin + ((uLeft + (1.2 * scaleFt)) * rightDir) + ((curV + (3.6 * scaleFt)) * upDir);
+                    TextNote hdrNote = TextNote.Create(doc, view.Id, pHdr, headerTitle, hdrOpts);
+                    TagGostElement(hdrNote, GostAnnotationComment);
+                }
+
                 TextNoteOptions leftOpts = new TextNoteOptions
                 {
                     TypeId = fontLayerId,
@@ -1089,8 +1106,8 @@ namespace RevitViewPlacer
                     TextNote nameNote = TextNote.Create(doc, view.Id, pTextL, layers[i].Name, leftOpts);
                     TagGostElement(nameNote, GostAnnotationComment);
 
-                    // Текст толщины слоя со знаком минус (выравнивание слева от фиксированной позиции 62 мм)
-                    XYZ pTextR = origin + ((uLeft + (61.0 * scaleFt)) * rightDir) + ((nextV + (3.4 * scaleFt)) * upDir);
+                    // Текст толщины слоя со знаком минус (выравнивание слева от фиксированной позиции 66 мм)
+                    XYZ pTextR = origin + ((uLeft + (66.0 * scaleFt)) * rightDir) + ((nextV + (3.4 * scaleFt)) * upDir);
                     TextNote thkNote = TextNote.Create(doc, view.Id, pTextR, layers[i].Thickness, leftOpts);
                     TagGostElement(thkNote, GostAnnotationComment);
 
@@ -1256,12 +1273,13 @@ namespace RevitViewPlacer
 
                 // Запас слева (под строчку отметок высот: выноска 16 мм + полочка 14 мм + поля = 45 мм)
                 double leftPadFt = 45.0 * scaleFt;
-                // Запас справа: для разрезов правые отметки исключены (12 мм), для фасадов под отметки 45 мм
-                double rightPadFt = (isSection ? 12.0 : 45.0) * scaleFt;
+                // Запас справа: для разрезов учитываем правый край флажка кровли (uRoofFlag + 88 мм), для фасадов — отметки 45 мм
+                double flagRightOverflowFt = (uMin + ((uMax - uMin) * 0.58) + (90.0 * scaleFt)) - uMax;
+                double rightPadFt = isSection ? Math.Max(14.0 * scaleFt, flagRightOverflowFt) : (45.0 * scaleFt);
                 // Запас снизу (под линию земли, две размерные линии и кружки осей Ø8 мм на отметке -32 мм: 45 мм)
                 double bottomPadFt = 45.0 * scaleFt;
-                // Запас сверху (под отметку конька и этажерку кровли: 55 мм для разреза, 35 мм для фасада)
-                double topPadFt = (isSection ? 55.0 : 35.0) * scaleFt;
+                // Запас сверху (под отметку конька и этажерку инверсионной кровли: 58 мм для разреза, 35 мм для фасада)
+                double topPadFt = (isSection ? 58.0 : 35.0) * scaleFt;
 
                 BoundingBoxXYZ curCb = view.CropBox;
                 double minZ = Math.Min(curCb.Min.Z, -1000.0 * MmToFeet);
@@ -1543,6 +1561,11 @@ namespace RevitViewPlacer
                         else if (text.Contains("мембрана", StringComparison.OrdinalIgnoreCase) ||
                                  text.Contains("стяжка", StringComparison.OrdinalIgnoreCase) ||
                                  text.Contains("гравий", StringComparison.OrdinalIgnoreCase) ||
+                                 text.Contains("Балласт", StringComparison.OrdinalIgnoreCase) ||
+                                 text.Contains("геотекстиль", StringComparison.OrdinalIgnoreCase) ||
+                                 text.Contains("пенополистирол", StringComparison.OrdinalIgnoreCase) ||
+                                 text.Contains("Керамзитобетон", StringComparison.OrdinalIgnoreCase) ||
+                                 text.Contains("Инверсионная", StringComparison.OrdinalIgnoreCase) ||
                                  text.Contains("Теплоизоляция", StringComparison.OrdinalIgnoreCase) ||
                                  text.Contains("Пароизоляционная", StringComparison.OrdinalIgnoreCase) ||
                                  text.Contains("плита покрытия", StringComparison.OrdinalIgnoreCase) ||
