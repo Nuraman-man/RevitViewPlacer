@@ -45,15 +45,21 @@ namespace RevitViewPlacer
                     window.ResultPlanItems,
                     window.ResultConfig,
                     window.DeletePreviousPluginFurniture,
-                    window.FixRoomSpelling);
+                    window.FixRoomSpelling,
+                    window.SelectedLevelIds);
 
                 tx.Commit();
             }
 
+            string levelsInfo = window.SelectedLevelNames.Count > 0
+                ? string.Join(", ", window.SelectedLevelNames)
+                : "все выбранные";
+
             string summary =
+                $"Этажи расстановки: {levelsInfo}\n" +
                 $"Размещено элементов мебели и оборудования: {result.PlacedCount}\n" +
                 $"Меблировано помещений: {result.RoomsFurnishedCount}\n" +
-                $"Удалено старой автомебели: {result.DeletedPreviousCount}\n" +
+                $"Удалено старой автомебели (на выбранных этажах): {result.DeletedPreviousCount}\n" +
                 $"Исправлено названий помещений: {result.SpellFixedCount}";
 
             if (result.SpellFixes.Count > 0)

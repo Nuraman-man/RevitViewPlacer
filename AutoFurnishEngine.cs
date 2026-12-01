@@ -91,6 +91,8 @@ namespace RevitViewPlacer
     public sealed class RoomFurnishPlanItem
     {
         public ElementId RoomId { get; set; } = ElementId.InvalidElementId;
+        public ElementId LevelId { get; set; } = ElementId.InvalidElementId;
+        public double LevelElevationFt { get; set; }
         public string RoomNumber { get; set; } = string.Empty;
         public string RoomName { get; set; } = string.Empty;
         public string SuggestedRoomName { get; set; } = string.Empty;
@@ -443,6 +445,8 @@ namespace RevitViewPlacer
                 items.Add(new RoomFurnishPlanItem
                 {
                     RoomId = info.Room.Id,
+                    LevelId = info.Room.LevelId,
+                    LevelElevationFt = lvl?.Elevation ?? 0.0,
                     RoomNumber = roomNum,
                     RoomName = info.RawName,
                     SuggestedRoomName = info.CorrectedName,
@@ -1430,7 +1434,8 @@ namespace RevitViewPlacer
             List<RoomFurnishPlanItem> planItems,
             AutoFurnishConfig config,
             bool deletePreviousPluginFurniture,
-            bool fixRoomSpelling = true)
+            bool fixRoomSpelling = true,
+            ISet<ElementId>? targetLevelIds = null)
         {
             List<string> warnings = [];
             List<string> roomSummaries = [];
@@ -1446,7 +1451,7 @@ namespace RevitViewPlacer
 
             if (deletePreviousPluginFurniture)
             {
-                deletedCount = DeletePreviousPluginFurniture(doc);
+                deletedCount = DeletePreviousPluginFurniture(doc, targetLevelIds);
             }
 
             List<FurnitureFamilyEntry> scannedFamilies = ScanLibraryFolders(config.LibraryFolders);
@@ -1603,7 +1608,7 @@ namespace RevitViewPlacer
             return symbol;
         }
 
-        private static int DeletePreviousPluginFurniture(Document doc)
+        private static int DeletePreviousPluginFurniture(Document doc, ISet<ElementId>? targetLevelIds = null)
         {
             List<ElementId> toDelete = [];
             BuiltInCategory[] categories =
@@ -1627,10 +1632,28 @@ namespace RevitViewPlacer
             foreach (FamilyInstance fi in instances)
             {
                 string? comment = fi.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)?.AsString();
-                if (string.Equals(comment, PluginMarkerComment, StringComparison.Ordinal))
+                if (!string.Equals(comment, PluginMarkerComment, StringComparison.Ordinal))
                 {
-                    toDelete.Add(fi.Id);
+                    continue;
                 }
+
+                if (targetLevelIds != null)
+                {
+                    ElementId fiLevelId = fi.LevelId;
+                    if (fiLevelId == ElementId.InvalidElementId)
+                    {
+                        fiLevelId = fi.get_Parameter(BuiltInParameter.FAMILY_LEVEL_PARAM)?.AsElementId()
+                                    ?? fi.get_Parameter(BuiltInParameter.INSTANCE_SCHEDULE_ONLY_LEVEL_PARAM)?.AsElementId()
+                                    ?? ElementId.InvalidElementId;
+                    }
+
+                    if (fiLevelId != ElementId.InvalidElementId && !targetLevelIds.Contains(fiLevelId))
+                    {
+                        continue;
+                    }
+                }
+
+                toDelete.Add(fi.Id);
             }
 
             if (toDelete.Count > 0)

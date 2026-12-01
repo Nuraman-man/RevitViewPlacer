@@ -5,6 +5,7 @@ using System.ComponentModel;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Data;
 using System.Windows.Media;
 using Autodesk.Revit.DB;
@@ -29,6 +30,8 @@ namespace RevitViewPlacer
         public Action<RoomPlanRowViewModel, string>? RowChangedCallback { get; set; }
 
         public ElementId RoomId { get; init; } = ElementId.InvalidElementId;
+        public ElementId LevelId { get; init; } = ElementId.InvalidElementId;
+        public double LevelElevationFt { get; init; }
         public string RoomNumber { get; init; } = string.Empty;
         public string RoomName { get; init; } = string.Empty;
         public string SuggestedRoomName { get; init; } = string.Empty;
@@ -182,6 +185,16 @@ namespace RevitViewPlacer
         public string Label { get; init; } = string.Empty;
     }
 
+    internal sealed class FloorFilterEntry
+    {
+        public ElementId LevelId { get; init; } = ElementId.InvalidElementId;
+        public string LevelName { get; init; } = string.Empty;
+        public double ElevationFt { get; init; }
+        public int RoomCount { get; set; }
+        public CheckBox? PopupCheckBox { get; set; }
+        public Button? ChipButton { get; set; }
+    }
+
     /// <summary>
     /// Окно настройки библиотек .rfa, словаря названий помещений и авторасстановки комплектов мебели.
     /// </summary>
@@ -203,12 +216,22 @@ namespace RevitViewPlacer
         private readonly CheckBox _syncSameNameCheck;
         private readonly CheckBox _deletePreviousCheck;
         private readonly CheckBox _fixSpellingCheck;
+        private readonly Button _floorsPopupBtn;
+        private readonly Popup _floorsPopup;
+        private readonly StackPanel _floorsPopupListPanel;
+        private readonly WrapPanel _floorChipsPanel;
+        private readonly TextBlock _floorSelectionStatsLabel;
+        private readonly ICollectionView _roomsCollectionView;
+        private readonly List<FloorFilterEntry> _availableLevels = [];
+        private readonly HashSet<ElementId> _disabledLevelIds = [];
         private readonly DataGrid _roomsGrid;
         private readonly DataGrid _rulesGrid;
         private bool _isUpdatingRows;
 
         public bool IsConfirmed { get; private set; }
         public List<RoomFurnishPlanItem> ResultPlanItems { get; private set; } = [];
+        public HashSet<ElementId> SelectedLevelIds { get; private set; } = [];
+        public List<string> SelectedLevelNames { get; private set; } = [];
         public AutoFurnishConfig ResultConfig => _config;
         public bool DeletePreviousPluginFurniture => _deletePreviousCheck.IsChecked == true;
         public bool FixRoomSpelling => _fixSpellingCheck.IsChecked == true;
@@ -406,8 +429,137 @@ namespace RevitViewPlacer
             };
 
             WpfGrid roomsTabGrid = new WpfGrid { Margin = new Thickness(8) };
-            roomsTabGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            roomsTabGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            roomsTabGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Панель выбора этажей
+            roomsTabGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Панель инструментов таблицы
+            roomsTabGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // Таблица
+
+            // Панель выбора этажей («На какие этажи добавить мебель»)
+            Border floorBarBorder = new Border
+            {
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(239, 246, 255)),
+                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(191, 219, 254)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(10, 6, 10, 6),
+                Margin = new Thickness(0, 0, 0, 8)
+            };
+
+            WpfGrid floorBarGrid = new WpfGrid();
+            floorBarGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            floorBarGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            floorBarGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel floorLeftPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _floorsPopupBtn = new Button
+            {
+                Content = "🏢 Выбрать этажи: Все ▾",
+                Padding = new Thickness(12, 5, 12, 5),
+                FontSize = 12.2,
+                FontWeight = FontWeights.SemiBold,
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(37, 99, 235)),
+                Foreground = Brushes.White,
+                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(29, 78, 216)),
+                BorderThickness = new Thickness(1),
+                Cursor = System.Windows.Input.Cursors.Hand
+            };
+
+            // Всплывающее меню выбора этажей с галочками и быстрыми кнопками
+            Border popupBorder = new Border
+            {
+                Background = Brushes.White,
+                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(148, 163, 184)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(12),
+                MinWidth = 320,
+                MaxWidth = 420
+            };
+            StackPanel popupRoot = new StackPanel();
+            popupRoot.Children.Add(new TextBlock
+            {
+                Text = "На какие этажи добавить мебель:",
+                FontWeight = FontWeights.SemiBold,
+                FontSize = 13,
+                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(30, 41, 59)),
+                Margin = new Thickness(0, 0, 0, 8)
+            });
+
+            WrapPanel popupQuickBtns = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
+            Button btnAllFloors = CreateActionButton("Все этажи", false);
+            btnAllFloors.Padding = new Thickness(8, 3, 8, 3);
+            btnAllFloors.FontSize = 11.2;
+            btnAllFloors.Click += (_, _) => SetLevelsEnabledMode(mode: 0);
+
+            Button btnFirstFloorOnly = CreateActionButton("Только 1-й этаж", false);
+            btnFirstFloorOnly.Padding = new Thickness(8, 3, 8, 3);
+            btnFirstFloorOnly.FontSize = 11.2;
+            btnFirstFloorOnly.Margin = new Thickness(6, 0, 0, 0);
+            btnFirstFloorOnly.Click += (_, _) => SetLevelsEnabledMode(mode: 1);
+
+            Button btnClearFloors = CreateActionButton("Снять все", false);
+            btnClearFloors.Padding = new Thickness(8, 3, 8, 3);
+            btnClearFloors.FontSize = 11.2;
+            btnClearFloors.Margin = new Thickness(6, 0, 0, 0);
+            btnClearFloors.Click += (_, _) => SetLevelsEnabledMode(mode: 2);
+
+            popupQuickBtns.Children.Add(btnAllFloors);
+            popupQuickBtns.Children.Add(btnFirstFloorOnly);
+            popupQuickBtns.Children.Add(btnClearFloors);
+            popupRoot.Children.Add(popupQuickBtns);
+
+            _floorsPopupListPanel = new StackPanel();
+            ScrollViewer popupScroll = new ScrollViewer
+            {
+                Content = _floorsPopupListPanel,
+                MaxHeight = 240,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+            };
+            popupRoot.Children.Add(popupScroll);
+
+            Button btnClosePopup = CreateActionButton("Готово", true);
+            btnClosePopup.Margin = new Thickness(0, 10, 0, 0);
+            btnClosePopup.HorizontalAlignment = HorizontalAlignment.Right;
+            popupRoot.Children.Add(btnClosePopup);
+
+            popupBorder.Child = popupRoot;
+            _floorsPopup = new Popup
+            {
+                Child = popupBorder,
+                PlacementTarget = _floorsPopupBtn,
+                Placement = PlacementMode.Bottom,
+                StaysOpen = false,
+                AllowsTransparency = false
+            };
+            _floorsPopupBtn.Click += (_, _) => _floorsPopup.IsOpen = !_floorsPopup.IsOpen;
+            btnClosePopup.Click += (_, _) => _floorsPopup.IsOpen = false;
+
+            floorLeftPanel.Children.Add(_floorsPopupBtn);
+            floorLeftPanel.Children.Add(_floorsPopup);
+            WpfGrid.SetColumn(floorLeftPanel, 0);
+            floorBarGrid.Children.Add(floorLeftPanel);
+
+            _floorChipsPanel = new WrapPanel
+            {
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(10, 0, 10, 0)
+            };
+            WpfGrid.SetColumn(_floorChipsPanel, 1);
+            floorBarGrid.Children.Add(_floorChipsPanel);
+
+            _floorSelectionStatsLabel = new TextBlock
+            {
+                Text = "К расстановке: 0 помещ.",
+                VerticalAlignment = VerticalAlignment.Center,
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(30, 64, 175))
+            };
+            WpfGrid.SetColumn(_floorSelectionStatsLabel, 2);
+            floorBarGrid.Children.Add(_floorSelectionStatsLabel);
+
+            floorBarBorder.Child = floorBarGrid;
+            WpfGrid.SetRow(floorBarBorder, 0);
+            roomsTabGrid.Children.Add(floorBarBorder);
 
             WpfGrid tableToolbar = new WpfGrid { Margin = new Thickness(0, 0, 0, 8) };
             tableToolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -426,7 +578,7 @@ namespace RevitViewPlacer
             StackPanel selButtons = new StackPanel { Orientation = Orientation.Horizontal };
             Button saveAsRuleBtn = CreateActionButton("★ Запомнить правило для выбранного названия", false);
             saveAsRuleBtn.Click += OnSaveSelectedRowAsRuleClick;
-            Button selectAllBtn = CreateActionButton("Выбрать все", false);
+            Button selectAllBtn = CreateActionButton("Выбрать все на этажах", false);
             selectAllBtn.Margin = new Thickness(6, 0, 0, 0);
             selectAllBtn.Click += (_, _) => SetAllRowsSelected(true);
             Button clearAllBtn = CreateActionButton("Снять все", false);
@@ -437,12 +589,16 @@ namespace RevitViewPlacer
             selButtons.Children.Add(clearAllBtn);
             WpfGrid.SetColumn(selButtons, 1);
             tableToolbar.Children.Add(selButtons);
-            WpfGrid.SetRow(tableToolbar, 0);
+            WpfGrid.SetRow(tableToolbar, 1);
             roomsTabGrid.Children.Add(tableToolbar);
+
+            _roomsCollectionView = CollectionViewSource.GetDefaultView(_roomRows);
+            _roomsCollectionView.Filter = obj =>
+                obj is RoomPlanRowViewModel r && !_disabledLevelIds.Contains(r.LevelId);
 
             _roomsGrid = new DataGrid
             {
-                ItemsSource = _roomRows,
+                ItemsSource = _roomsCollectionView,
                 AutoGenerateColumns = false,
                 CanUserAddRows = false,
                 CanUserDeleteRows = false,
@@ -530,7 +686,7 @@ namespace RevitViewPlacer
                 Width = 145
             });
 
-            WpfGrid.SetRow(_roomsGrid, 1);
+            WpfGrid.SetRow(_roomsGrid, 2);
             roomsTabGrid.Children.Add(_roomsGrid);
             roomsTab.Content = roomsTabGrid;
             tabs.Items.Add(roomsTab);
@@ -656,7 +812,7 @@ namespace RevitViewPlacer
             };
             _deletePreviousCheck = new CheckBox
             {
-                Content = "Удалить ранее расставленную плагином мебель перед новой генерацией",
+                Content = "Удалить ранее расставленную плагином мебель на выбранных этажах перед генерацией",
                 IsChecked = true,
                 FontSize = 12.5,
                 Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(51, 65, 85))
@@ -762,15 +918,18 @@ namespace RevitViewPlacer
                 _roomRows.Clear();
                 foreach (RoomFurnishPlanItem item in plan)
                 {
+                    bool levelEnabled = !_disabledLevelIds.Contains(item.LevelId);
                     RoomPlanRowViewModel vm = new RoomPlanRowViewModel
                     {
                         RoomId = item.RoomId,
+                        LevelId = item.LevelId,
+                        LevelElevationFt = item.LevelElevationFt,
                         RoomNumber = item.RoomNumber,
                         RoomName = item.RoomName,
                         SuggestedRoomName = item.SuggestedRoomName,
                         LevelName = item.LevelName,
                         AreaM2 = item.AreaM2,
-                        IsSelected = item.IsSelected,
+                        IsSelected = item.IsSelected && levelEnabled,
                         Role = item.Role,
                         Strategy = item.Strategy,
                         SelectedFamilyPath = item.SelectedFamilyPath,
@@ -780,11 +939,216 @@ namespace RevitViewPlacer
                     };
                     _roomRows.Add(vm);
                 }
+                RebuildFloorSelectorsUI();
+                _roomsCollectionView.Refresh();
+                UpdateFloorSelectionSummary();
             }
             finally
             {
                 _isUpdatingRows = false;
             }
+        }
+
+        private void RebuildFloorSelectorsUI()
+        {
+            _availableLevels.Clear();
+            _floorsPopupListPanel.Children.Clear();
+            _floorChipsPanel.Children.Clear();
+
+            var grouped = _roomRows
+                .GroupBy(r => r.LevelId)
+                .Select(g =>
+                {
+                    RoomPlanRowViewModel first = g.First();
+                    string name = string.IsNullOrWhiteSpace(first.LevelName) ? "Без уровня" : first.LevelName;
+                    return new FloorFilterEntry
+                    {
+                        LevelId = g.Key,
+                        LevelName = name,
+                        ElevationFt = first.LevelElevationFt,
+                        RoomCount = g.Count()
+                    };
+                })
+                .OrderBy(x => x.ElevationFt)
+                .ThenBy(x => x.LevelName, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            foreach (FloorFilterEntry entry in grouped)
+            {
+                bool isEnabled = !_disabledLevelIds.Contains(entry.LevelId);
+                double elevM = entry.ElevationFt * 0.3048;
+                string elevStr = Math.Abs(elevM) < 0.005 ? "±0.000" : (elevM > 0 ? $"+{elevM:F3}" : $"{elevM:F3}");
+
+                CheckBox cb = new CheckBox
+                {
+                    Content = $"{entry.LevelName} (отм. {elevStr}) — {entry.RoomCount} помещ.",
+                    IsChecked = isEnabled,
+                    FontSize = 12.2,
+                    Margin = new Thickness(0, 4, 0, 4),
+                    Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(30, 41, 59)),
+                    Cursor = System.Windows.Input.Cursors.Hand
+                };
+                ElementId capturedId = entry.LevelId;
+                cb.Click += (_, _) => SetSingleLevelEnabled(capturedId, cb.IsChecked == true);
+
+                Button chip = new Button
+                {
+                    Padding = new Thickness(9, 3, 9, 3),
+                    Margin = new Thickness(0, 2, 6, 2),
+                    FontSize = 11.5,
+                    BorderThickness = new Thickness(1),
+                    Cursor = System.Windows.Input.Cursors.Hand
+                };
+                chip.Click += (_, _) => SetSingleLevelEnabled(capturedId, _disabledLevelIds.Contains(capturedId));
+
+                entry.PopupCheckBox = cb;
+                entry.ChipButton = chip;
+                StyleFloorChipButton(entry, isEnabled);
+
+                _availableLevels.Add(entry);
+                _floorsPopupListPanel.Children.Add(cb);
+                _floorChipsPanel.Children.Add(chip);
+            }
+        }
+
+        private static void StyleFloorChipButton(FloorFilterEntry entry, bool isEnabled)
+        {
+            if (entry.ChipButton == null)
+            {
+                return;
+            }
+
+            entry.ChipButton.Content = isEnabled
+                ? $"✓ {entry.LevelName} ({entry.RoomCount})"
+                : $"✕ {entry.LevelName} ({entry.RoomCount})";
+            entry.ChipButton.FontWeight = isEnabled ? FontWeights.SemiBold : FontWeights.Normal;
+            entry.ChipButton.Background = isEnabled
+                ? new WpfSolidColorBrush(WpfColor.FromRgb(219, 234, 254))
+                : new WpfSolidColorBrush(WpfColor.FromRgb(241, 245, 249));
+            entry.ChipButton.Foreground = isEnabled
+                ? new WpfSolidColorBrush(WpfColor.FromRgb(30, 64, 175))
+                : new WpfSolidColorBrush(WpfColor.FromRgb(100, 116, 139));
+            entry.ChipButton.BorderBrush = isEnabled
+                ? new WpfSolidColorBrush(WpfColor.FromRgb(96, 165, 250))
+                : new WpfSolidColorBrush(WpfColor.FromRgb(203, 213, 225));
+        }
+
+        private void SetSingleLevelEnabled(ElementId levelId, bool enabled)
+        {
+            if (enabled)
+            {
+                _disabledLevelIds.Remove(levelId);
+            }
+            else
+            {
+                _disabledLevelIds.Add(levelId);
+            }
+
+            ApplyLevelSelectionToRows(specificLevelId: levelId, enabledState: enabled);
+        }
+
+        /// <summary>
+        /// mode: 0 = все этажи, 1 = только первый (нижний) этаж, 2 = снять все этажи.
+        /// </summary>
+        private void SetLevelsEnabledMode(int mode)
+        {
+            _disabledLevelIds.Clear();
+            if (mode == 1 && _availableLevels.Count > 0)
+            {
+                ElementId firstLevelId = _availableLevels[0].LevelId;
+                foreach (FloorFilterEntry lv in _availableLevels)
+                {
+                    if (lv.LevelId != firstLevelId)
+                    {
+                        _disabledLevelIds.Add(lv.LevelId);
+                    }
+                }
+            }
+            else if (mode == 2)
+            {
+                foreach (FloorFilterEntry lv in _availableLevels)
+                {
+                    _disabledLevelIds.Add(lv.LevelId);
+                }
+            }
+
+            ApplyLevelSelectionToRows(specificLevelId: null, enabledState: mode == 0);
+        }
+
+        private void ApplyLevelSelectionToRows(ElementId? specificLevelId, bool enabledState)
+        {
+            bool prevUpdating = _isUpdatingRows;
+            _isUpdatingRows = true;
+            try
+            {
+                foreach (RoomPlanRowViewModel row in _roomRows)
+                {
+                    if (specificLevelId != null && row.LevelId != specificLevelId)
+                    {
+                        continue;
+                    }
+
+                    bool isFloorActive = !_disabledLevelIds.Contains(row.LevelId);
+                    if (!isFloorActive)
+                    {
+                        row.IsSelected = false;
+                    }
+                    else if (specificLevelId != null ? enabledState : true)
+                    {
+                        row.IsSelected = row.Role != RoomFunctionalRole.Skip && !string.IsNullOrWhiteSpace(row.SelectedFamilyPath);
+                    }
+                }
+
+                foreach (FloorFilterEntry entry in _availableLevels)
+                {
+                    bool active = !_disabledLevelIds.Contains(entry.LevelId);
+                    if (entry.PopupCheckBox != null)
+                    {
+                        entry.PopupCheckBox.IsChecked = active;
+                    }
+                    StyleFloorChipButton(entry, active);
+                }
+
+                _roomsCollectionView.Refresh();
+                UpdateFloorSelectionSummary();
+            }
+            finally
+            {
+                _isUpdatingRows = prevUpdating;
+            }
+        }
+
+        private void UpdateFloorSelectionSummary()
+        {
+            int totalFloors = _availableLevels.Count;
+            List<FloorFilterEntry> activeFloors = _availableLevels
+                .Where(l => !_disabledLevelIds.Contains(l.LevelId))
+                .ToList();
+            int activeFloorCount = activeFloors.Count;
+
+            if (totalFloors == 0)
+            {
+                _floorsPopupBtn.Content = "🏢 Этажи: нет помещений";
+            }
+            else if (activeFloorCount == totalFloors)
+            {
+                _floorsPopupBtn.Content = $"🏢 Выбрать этажи: Все ({totalFloors}) ▾";
+            }
+            else if (activeFloorCount == 0)
+            {
+                _floorsPopupBtn.Content = $"🏢 Выбрать этажи: Не выбраны (0/{totalFloors}) ▾";
+            }
+            else if (activeFloorCount == 1)
+            {
+                _floorsPopupBtn.Content = $"🏢 Этаж: {activeFloors[0].LevelName} (1/{totalFloors}) ▾";
+            }
+            else
+            {
+                _floorsPopupBtn.Content = $"🏢 Выбрать этажи: {activeFloorCount} из {totalFloors} ▾";
+            }
+
+            int activeRooms = _roomRows.Count(r => r.IsSelected && r.Role != RoomFunctionalRole.Skip && !_disabledLevelIds.Contains(r.LevelId));
+            _floorSelectionStatsLabel.Text = $"К расстановке: {activeRooms} помещ. (этажей: {activeFloorCount} из {totalFloors})";
         }
 
         private void OnRoomRowPropertyChanged(RoomPlanRowViewModel changedRow, string propName)
@@ -848,7 +1212,8 @@ namespace RevitViewPlacer
 
                         if (AutoFurnishEngine.NormalizeRoomName(peer.RoomName) == targetNorm)
                         {
-                            peer.IsSelected = changedRow.IsSelected;
+                            bool peerFloorEnabled = !_disabledLevelIds.Contains(peer.LevelId);
+                            peer.IsSelected = changedRow.IsSelected && peerFloorEnabled;
                             peer.Role = changedRow.Role;
                             peer.Strategy = changedRow.Strategy;
                             peer.SelectedFamilyPath = changedRow.SelectedFamilyPath;
@@ -863,6 +1228,8 @@ namespace RevitViewPlacer
                         }
                     }
                 }
+
+                UpdateFloorSelectionSummary();
             }
             finally
             {
@@ -945,11 +1312,18 @@ namespace RevitViewPlacer
             {
                 foreach (RoomPlanRowViewModel row in _roomRows)
                 {
+                    if (_disabledLevelIds.Contains(row.LevelId))
+                    {
+                        row.IsSelected = false;
+                        continue;
+                    }
+
                     if (row.Role != RoomFunctionalRole.Skip)
                     {
                         row.IsSelected = isSelected;
                     }
                 }
+                UpdateFloorSelectionSummary();
             }
             finally
             {
@@ -998,6 +1372,21 @@ namespace RevitViewPlacer
 
         private void OnRunClick(object sender, RoutedEventArgs e)
         {
+            List<FloorFilterEntry> activeLevels = _availableLevels
+                .Where(l => !_disabledLevelIds.Contains(l.LevelId))
+                .ToList();
+
+            if (_availableLevels.Count > 0 && activeLevels.Count == 0)
+            {
+                MessageBox.Show(
+                    this,
+                    "Выберите хотя бы один этаж с помощью кнопки «🏢 Выбрать этажи», чтобы добавить мебель.",
+                    "Не выбраны этажи",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+                return;
+            }
+
             if (double.TryParse(_gridSpacingBox.Text, out double gridMm) && gridMm >= 1000.0)
             {
                 _config.GridSpacingMm = gridMm;
@@ -1011,9 +1400,14 @@ namespace RevitViewPlacer
             SyncCustomRulesToConfig();
             AutoFurnishEngine.SaveConfig(_config);
 
+            SelectedLevelIds = activeLevels.Select(l => l.LevelId).ToHashSet();
+            SelectedLevelNames = activeLevels.Select(l => l.LevelName).ToList();
+
             ResultPlanItems = _roomRows.Select(r => new RoomFurnishPlanItem
             {
                 RoomId = r.RoomId,
+                LevelId = r.LevelId,
+                LevelElevationFt = r.LevelElevationFt,
                 RoomNumber = r.RoomNumber,
                 RoomName = _fixSpellingCheck.IsChecked == true && !string.IsNullOrWhiteSpace(r.SuggestedRoomName)
                     ? r.SuggestedRoomName
@@ -1021,7 +1415,7 @@ namespace RevitViewPlacer
                 SuggestedRoomName = r.SuggestedRoomName,
                 LevelName = r.LevelName,
                 AreaM2 = r.AreaM2,
-                IsSelected = r.IsSelected,
+                IsSelected = r.IsSelected && !_disabledLevelIds.Contains(r.LevelId),
                 Role = r.Role,
                 Strategy = r.Strategy,
                 SelectedFamilyPath = r.SelectedFamilyPath,
