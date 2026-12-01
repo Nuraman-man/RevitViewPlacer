@@ -1948,6 +1948,9 @@ namespace RevitViewPlacer
                 {
                     try { doc.Delete(oldFenceIds); } catch { }
                 }
+                // После doc.Delete управляемые обертки удаленных DirectShape становятся недействительными —
+                // любое обращение к ним (get_Parameter, Id) бросает InvalidObjectException
+                allSiteShapes.RemoveAll(ds => !ds.IsValidObject);
             }
             else if (sitePoly.Count != 4 || editorConfig != null)
             {
@@ -1956,6 +1959,8 @@ namespace RevitViewPlacer
                 {
                     try { doc.Delete(oldFenceIds); } catch { }
                 }
+                allSiteShapes.RemoveAll(ds => !ds.IsValidObject);
+
                 List<Rect2> gateBoxes = [];
                 foreach (DirectShape ds in allSiteShapes)
                 {
@@ -1982,6 +1987,7 @@ namespace RevitViewPlacer
             {
                 try { doc.Delete(oldTreeShapeIds); } catch { }
             }
+            allSiteShapes.RemoveAll(ds => !ds.IsValidObject);
 
             bool incTrees = editorConfig?.IncludePerimeterTrees ?? true;
             if (!incTrees)
