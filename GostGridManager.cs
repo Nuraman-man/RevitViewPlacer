@@ -547,27 +547,8 @@ namespace RevitViewPlacer
 
             BoundingBoxXYZ? bBox = buildingWorldBox ?? SheetLayoutEngine.ComputeBuildingWorldBoundingBox(doc);
 
-            // Собираем конструкции для фильтрации действительно неиспользуемых ортогональных осей
-            List<Wall> allWalls = new FilteredElementCollector(doc)
-                .OfCategory(BuiltInCategory.OST_Walls).WhereElementIsNotElementType().OfType<Wall>()
-                .Where(w => !SheetLayoutEngine.IsSitePlanElement(doc, w)).ToList();
-            List<Element> allColumns = new FilteredElementCollector(doc)
-                .WhereElementIsNotElementType()
-                .WherePasses(new LogicalOrFilter(
-                    new ElementCategoryFilter(BuiltInCategory.OST_Columns),
-                    new ElementCategoryFilter(BuiltInCategory.OST_StructuralColumns)))
-                .Where(c => !SheetLayoutEngine.IsSitePlanElement(doc, c)).ToList();
-            List<Element> allBeams = new FilteredElementCollector(doc)
-                .OfCategory(BuiltInCategory.OST_StructuralFraming).WhereElementIsNotElementType()
-                .Where(b => !SheetLayoutEngine.IsSitePlanElement(doc, b)).ToList();
-            List<Element> allSlabs = new FilteredElementCollector(doc)
-                .WhereElementIsNotElementType()
-                .WherePasses(new LogicalOrFilter(
-                    new ElementCategoryFilter(BuiltInCategory.OST_Floors),
-                    new ElementCategoryFilter(BuiltInCategory.OST_Roofs)))
-                .Where(s => !SheetLayoutEngine.IsSitePlanElement(doc, s)).ToList();
-
-            // Формируем упорядоченные списки числовых и буквенных осей по ГОСТ Р 21.101-2020
+            // Формируем упорядоченные списки числовых и буквенных осей по ГОСТ Р 21.101-2020.
+            // Сохраняем ВСЕ оси, созданные в проекте (ни одну ось не отбрасываем и не переименовываем в «Доп.»).
             List<Grid> numberGrids = [];
             List<Grid> letterGrids = [];
             HashSet<ElementId> activeIds = [];
@@ -590,33 +571,13 @@ namespace RevitViewPlacer
 
             // 2. Ортогональные оси (ГОСТ Р 21.101-2020 п. 5.3.2):
             //    Вертикальные -> цифры (1, 2, 3...) слева направо; Горизонтальные -> буквы (А, Б, В...) снизу вверх
-            if (systems.OrthoVert.Count > 0 || systems.OrthoHoriz.Count > 0)
+            foreach (var (g, _, _) in systems.OrthoVert.OrderBy(v => v.Coord))
             {
-                List<GridCandidate> vCands = [];
-                foreach (var (g, line, coord) in systems.OrthoVert)
-                {
-                    bool used = EvaluateGridUsage(line, true, coord, bBox, allWalls, allColumns, allBeams, allSlabs, out double errFt);
-                    vCands.Add(new GridCandidate(g, line, true, coord, used, errFt));
-                }
-
-                List<GridCandidate> hCands = [];
-                foreach (var (g, line, coord) in systems.OrthoHoriz)
-                {
-                    bool used = EvaluateGridUsage(line, false, coord, bBox, allWalls, allColumns, allBeams, allSlabs, out double errFt);
-                    hCands.Add(new GridCandidate(g, line, false, coord, used, errFt));
-                }
-
-                List<GridCandidate> usedVert = FilterAndDeduplicateGrids(vCands, bBox?.Min.X, bBox?.Max.X, DuplicateGridThresholdFt);
-                List<GridCandidate> usedHoriz = FilterAndDeduplicateGrids(hCands, bBox?.Min.Y, bBox?.Max.Y, DuplicateGridThresholdFt);
-
-                foreach (GridCandidate vc in usedVert)
-                {
-                    if (activeIds.Add(vc.Grid.Id)) numberGrids.Add(vc.Grid);
-                }
-                foreach (GridCandidate hc in usedHoriz)
-                {
-                    if (activeIds.Add(hc.Grid.Id)) letterGrids.Add(hc.Grid);
-                }
+                if (activeIds.Add(g.Id)) numberGrids.Add(g);
+            }
+            foreach (var (g, _, _) in systems.OrthoHoriz.OrderBy(h => h.Coord))
+            {
+                if (activeIds.Add(g.Id)) letterGrids.Add(g);
             }
 
             // 3. Повёрнутые параллельные семейства (например, поворотное крыло здания под 30°/45°):
@@ -902,24 +863,14 @@ namespace RevitViewPlacer
                     gostLinDimType, activeGridIds, ExpandCrop);
             }
 
-            // 5. Показываем активные оси этого этажа и скрываем неиспользуемые на данном этаже
-            List<ElementId> toHide = [];
+            // 5. Показываем ВСЕ координационные оси на плане этажа (никогда не скрываем оси на планах!)
             List<ElementId> toUnhide = [];
-
             foreach (Grid g in systems.AllGrids)
             {
-                if (activeGridIds.Contains(g.Id))
-                {
-                    if (g.IsHidden(planView)) toUnhide.Add(g.Id);
-                }
-                else
-                {
-                    if (!g.IsHidden(planView) && g.CanBeHidden(planView)) toHide.Add(g.Id);
-                }
+                if (g.IsHidden(planView)) toUnhide.Add(g.Id);
             }
 
             if (toUnhide.Count > 0) { try { planView.UnhideElements(toUnhide); } catch { } }
-            if (toHide.Count > 0) { try { planView.HideElements(toHide); } catch { } }
 
             // 6. Расширяем (никогда не сжимаем) CropBox, чтобы все кружки осей и угловые/линейные размеры были видны
             ApplyPlanGostCropBox(planView, cropMinX, cropMaxX, cropMinY, cropMaxY, scaleFt);
@@ -945,68 +896,13 @@ namespace RevitViewPlacer
             double z = planView.GenLevel?.Elevation ?? 0.0;
             XYZ cPlan = new XYZ(c.X, c.Y, z);
 
-            // 1. Определяем активные лучевые оси на ЭТОМ этаже (проверяем близость конструкций этажа к лучу!)
-            double rayHitTolFt = 1800.0 * MmToFeet;
-            double arcHitTolFt = 1800.0 * MmToFeet;
+            // 1. Сохраняем ВСЕ лучевые и дуговые оси системы (не скрываем оси на верхних/ступенчатых этажах!)
+            List<PolarRayItem> activeRays = ps.Rays.Where(r => !IsExtraUnusedGridName(r.Grid.Name)).ToList();
+            List<PolarArcItem> activeArcs = ps.Arcs.Where(a => !IsExtraUnusedGridName(a.Grid.Name)).ToList();
 
-            List<PolarRayItem> activeRays = [];
-            foreach (PolarRayItem ray in ps.Rays)
-            {
-                if (IsExtraUnusedGridName(ray.Grid.Name)) continue;
-
-                // Если точек этажа нет (пустой вид), оставляем все лучи; иначе проверяем, есть ли конструкции вдоль этого луча
-                bool hasElements = floorPts.Count == 0 || floorPts.Any(p =>
-                {
-                    XYZ diff = p - c;
-                    double r = diff.GetLength();
-                    if (r < Math.Max(0.5, ps.MinRadius - 6.0) || r > ps.MaxRadius + 8.0) return false;
-                    double along = diff.DotProduct(ray.OutwardDir);
-                    if (along <= 0) return false;
-                    double perp = Math.Abs((diff.X * ray.OutwardDir.Y) - (diff.Y * ray.OutwardDir.X));
-                    return perp <= rayHitTolFt;
-                });
-
-                if (hasElements)
-                {
-                    activeRays.Add(ray);
-                }
-            }
-
-            // Определяем активные дуговые оси на этом этаже
-            List<PolarArcItem> activeArcs = [];
-            if (activeRays.Count > 0 || ps.Rays.Count == 0)
-            {
-                foreach (PolarArcItem arcItem in ps.Arcs)
-                {
-                    if (IsExtraUnusedGridName(arcItem.Grid.Name)) continue;
-
-                    bool hasElements = floorPts.Count == 0 || floorPts.Any(p =>
-                    {
-                        double r = p.DistanceTo(c);
-                        if (Math.Abs(r - arcItem.Radius) > arcHitTolFt) return false;
-                        // Проверяем, что точка находится в угловом секторе именно этой дуги
-                        XYZ dir = (p - c).Normalize();
-                        return activeRays.Count == 0 || activeRays.Any(ray => ray.OutwardDir.DotProduct(dir) > 0.85);
-                    });
-
-                    if (hasElements)
-                    {
-                        activeArcs.Add(arcItem);
-                    }
-                }
-            }
-
-            // Если крыло вообще отсутствует на данном этаже (например, 4–5 этажи S-хостела без СЗ-крыла),
-            // то ничего не добавляем в activeGridIds — оси этого крыла аккуратно скроются только на этом этаже!
             if (activeRays.Count == 0 && activeArcs.Count == 0)
             {
                 return;
-            }
-
-            // Если лучи есть, но дуги отсеялись из-за больших допусков — оставляем дуги внутри диапазона крыла
-            if (activeArcs.Count == 0 && ps.Arcs.Count > 0 && activeRays.Count >= 2)
-            {
-                activeArcs.AddRange(ps.Arcs.Where(a => !IsExtraUnusedGridName(a.Grid.Name)));
             }
 
             foreach (PolarRayItem r in activeRays) activeGridIds.Add(r.Grid.Id);
@@ -1466,31 +1362,17 @@ namespace RevitViewPlacer
             HashSet<ElementId> activeGridIds,
             Action<XYZ> expandCrop)
         {
-            List<GridCandidate> vertCands = [];
-            foreach (var (g, line, coord) in systems.OrthoVert)
-            {
-                bool isExtra = IsExtraUnusedGridName(g.Name);
-                double errFt = 999.0;
-                bool used = !isExtra && EvaluateGridUsage(line, true, coord, levelBBox, viewWalls, viewColumns, viewBeams, viewSlabs, out errFt);
-                vertCands.Add(new GridCandidate(g, line, true, coord, used, errFt));
-            }
+            // Сохраняем ВСЕ ортогональные оси здания на каждом плане этажа (не скрываем оси на верхних/уменьшенных этажах
+            // и в открытых помещениях без стен вдоль оси; сближенные кружки отводим через ApplyBubbleAntiOverlapLeaders).
+            List<GridCandidate> activeVert = systems.OrthoVert
+                .OrderBy(v => v.Coord)
+                .Select(v => new GridCandidate(v.Grid, v.Line, true, v.Coord, true, 0.0))
+                .ToList();
 
-            List<GridCandidate> horizCands = [];
-            foreach (var (g, line, coord) in systems.OrthoHoriz)
-            {
-                bool isExtra = IsExtraUnusedGridName(g.Name);
-                double errFt = 999.0;
-                bool used = !isExtra && EvaluateGridUsage(line, false, coord, levelBBox, viewWalls, viewColumns, viewBeams, viewSlabs, out errFt);
-                horizCands.Add(new GridCandidate(g, line, false, coord, used, errFt));
-            }
-
-            List<GridCandidate> activeVert = FilterAndDeduplicateGrids(
-                vertCands.Where(c => !IsExtraUnusedGridName(c.Grid.Name)).ToList(),
-                levelBBox.Min.X, levelBBox.Max.X, DuplicateGridThresholdFt);
-
-            List<GridCandidate> activeHoriz = FilterAndDeduplicateGrids(
-                horizCands.Where(c => !IsExtraUnusedGridName(c.Grid.Name)).ToList(),
-                levelBBox.Min.Y, levelBBox.Max.Y, DuplicateGridThresholdFt);
+            List<GridCandidate> activeHoriz = systems.OrthoHoriz
+                .OrderBy(h => h.Coord)
+                .Select(h => new GridCandidate(h.Grid, h.Line, false, h.Coord, true, 0.0))
+                .ToList();
 
             foreach (GridCandidate vc in activeVert) activeGridIds.Add(vc.Grid.Id);
             foreach (GridCandidate hc in activeHoriz) activeGridIds.Add(hc.Grid.Id);
@@ -2195,7 +2077,7 @@ namespace RevitViewPlacer
             if (allGrids.Count == 0) return [];
 
             XYZ viewDir = view.ViewDirection.Normalize();
-            double toleranceFt = 3.0;
+            double toleranceFt = 15.0; // Широкий допуск, чтобы никогда не отсекать крайние оси здания
             List<(double U, string Name, Grid Grid)> intersecting = [];
 
             foreach (Grid g in allGrids)
@@ -2221,34 +2103,16 @@ namespace RevitViewPlacer
 
             if (intersecting.Count == 0) return [];
 
+            // Возвращаем ВСЕ перпендикулярные оси (исключаем только буквально наложенные дубликаты < 50 мм)
             var sorted = intersecting.OrderBy(x => x.U).ToList();
-            double minSpacingFt = Math.Max(400.0 * MmToFeet, 8.2 * scaleFt);
+            double exactDupTolFt = 50.0 * MmToFeet;
             List<GostGridItem> result = [];
 
             for (int i = 0; i < sorted.Count; i++)
             {
-                bool isFirst = i == 0;
-                bool isLast = i == sorted.Count - 1;
-
-                if (isFirst)
+                if (result.Count == 0 || Math.Abs(sorted[i].U - result[^1].U) >= exactDupTolFt)
                 {
                     result.Add(new GostGridItem(sorted[i].U, sorted[i].Name));
-                }
-                else if (isLast)
-                {
-                    if (result.Count > 1 && Math.Abs(sorted[i].U - result[^1].U) < minSpacingFt)
-                        result[^1] = new GostGridItem(sorted[i].U, sorted[i].Name);
-                    else if (Math.Abs(sorted[i].U - result[^1].U) >= DuplicateGridThresholdFt)
-                        result.Add(new GostGridItem(sorted[i].U, sorted[i].Name));
-                }
-                else
-                {
-                    double distFromPrev = Math.Abs(sorted[i].U - result[^1].U);
-                    double distToLast = Math.Abs(sorted[^1].U - sorted[i].U);
-                    if (distFromPrev >= minSpacingFt && distToLast >= minSpacingFt)
-                    {
-                        result.Add(new GostGridItem(sorted[i].U, sorted[i].Name));
-                    }
                 }
             }
 
@@ -2286,15 +2150,25 @@ namespace RevitViewPlacer
             List<GostGridItem> usedInSec = GetUsedGridsForSectionOrElevation(doc, vs, origin, rightDir, uMin, uMax, scale * MmToFeet);
             HashSet<string> allowedNames = usedInSec.Select(x => x.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
+            // Показываем все перпендикулярные оси вида (включая ранее скрытые) и скрываем только не перпендикулярные
+            List<ElementId> toUnhide = [];
             List<ElementId> toHide = [];
             foreach (Grid g in allGrids)
             {
-                if (!allowedNames.Contains(g.Name) && !g.IsHidden(vs) && g.CanBeHidden(vs))
+                if (allowedNames.Contains(g.Name))
+                {
+                    if (g.IsHidden(vs)) toUnhide.Add(g.Id);
+                }
+                else if (!g.IsHidden(vs) && g.CanBeHidden(vs))
                 {
                     toHide.Add(g.Id);
                 }
             }
 
+            if (toUnhide.Count > 0)
+            {
+                try { vs.UnhideElements(toUnhide); } catch { }
+            }
             if (toHide.Count > 0)
             {
                 try { vs.HideElements(toHide); } catch { }

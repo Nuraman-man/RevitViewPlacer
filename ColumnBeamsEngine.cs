@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using Autodesk.Revit.DB;
 using Autodesk.Revit.DB.ExtensibleStorage;
@@ -99,6 +100,145 @@ namespace RevitViewPlacer
                 .OrderBy(o => o.FamilyName, StringComparer.CurrentCultureIgnoreCase)
                 .ThenBy(o => o.TypeName, StringComparer.CurrentCultureIgnoreCase)
                 .ToList();
+        }
+
+        /// <summary>
+        /// Автоматически находит в библиотеке Revit стандартное семейство железобетонной балки/ригеля
+        /// («Бетон-Балка прямоугольного сечения.rfa»), загружает его в проект и создаёт типоразмеры ГОСТ
+        /// (Р-1 400×600, Р-2 300×500, Р-3 300×400), если в проекте ещё нет ни одного типа ригелей.
+        /// </summary>
+        public static bool TryAutoLoadDefaultBeamFamily(Document doc, out string loadedInfo)
+        {
+            loadedInfo = string.Empty;
+
+            string[] candidatePaths =
+            [
+                @"C:\ProgramData\Autodesk\RVT 2026\Libraries\Russian\Russia\Каркас несущий\Бетон\Бетон-Балка прямоугольного сечения.rfa",
+                @"C:\ProgramData\Autodesk\RVT 2025\Libraries\Russian\Russia\Каркас несущий\Бетон\Бетон-Балка прямоугольного сечения.rfa",
+                @"C:\ProgramData\Autodesk\RVT 2026\Libraries\English\Structural Framing\Concrete\M_Concrete-Rectangular Beam.rfa",
+                @"C:\ProgramData\Autodesk\RVT 2025\Libraries\English\Structural Framing\Concrete\M_Concrete-Rectangular Beam.rfa"
+            ];
+
+            string? rfaPath = candidatePaths.FirstOrDefault(File.Exists);
+            if (rfaPath == null)
+            {
+                foreach (string root in new[]
+                {
+                    @"C:\ProgramData\Autodesk\RVT 2026\Libraries",
+                    @"C:\ProgramData\Autodesk\RVT 2025\Libraries"
+                })
+                {
+                    if (!Directory.Exists(root)) continue;
+                    try
+                    {
+                        rfaPath = Directory.EnumerateFiles(root, "*.rfa", SearchOption.AllDirectories)
+                            .FirstOrDefault(p =>
+                                (p.Contains("Каркас несущий", StringComparison.OrdinalIgnoreCase) ||
+                                 p.Contains("Structural Framing", StringComparison.OrdinalIgnoreCase)) &&
+                                (p.Contains("Бетон-Балка", StringComparison.OrdinalIgnoreCase) ||
+                                 p.Contains("Concrete-Rectangular", StringComparison.OrdinalIgnoreCase)));
+                        if (rfaPath != null) break;
+                    }
+                    catch { }
+                }
+            }
+
+            if (string.IsNullOrEmpty(rfaPath)) return false;
+
+            using (Transaction tx = new Transaction(doc, "Автозагрузка семейства железобетонных ригелей ГОСТ"))
+            {
+                SheetLayoutEngine.ConfigureSilentTransaction(tx);
+                tx.Start();
+
+                try
+                {
+                    Family? fam = null;
+                    doc.LoadFamily(rfaPath, out fam);
+                    fam ??= new FilteredElementCollector(doc)
+                        .OfClass(typeof(Family))
+                        .Cast<Family>()
+                        .FirstOrDefault(f =>
+                            f.FamilyCategory?.Id == new ElementId(BuiltInCategory.OST_StructuralFraming) &&
+                            (f.Name.Contains("Бетон-Балка", StringComparison.OrdinalIgnoreCase) ||
+                             f.Name.Contains("Concrete-Rectangular", StringComparison.OrdinalIgnoreCase)));
+
+                    if (fam == null)
+                    {
+                        tx.RollBack();
+                        return false;
+                    }
+
+                    ElementId? firstSymId = fam.GetFamilySymbolIds().FirstOrDefault();
+                    FamilySymbol? baseSym = firstSymId != null ? doc.GetElement(firstSymId) as FamilySymbol : null;
+                    if (baseSym != null)
+                    {
+                        if (!baseSym.IsActive) baseSym.Activate();
+
+                        (string TypeName, string Mark, double WidthMm, double HeightMm)[] gostPresets =
+                        [
+                            ("Р-1 (400×600)", "Р-1", 400.0, 600.0),
+                            ("Р-2 (300×500)", "Р-2", 300.0, 500.0),
+                            ("Р-3 (300×400)", "Р-3", 300.0, 400.0)
+                        ];
+
+                        List<FamilySymbol> existingSyms = fam.GetFamilySymbolIds()
+                            .Select(id => doc.GetElement(id) as FamilySymbol)
+                            .Where(s => s != null)
+                            .Cast<FamilySymbol>()
+                            .ToList();
+
+                        foreach (var preset in gostPresets)
+                        {
+                            FamilySymbol? sym = existingSyms.FirstOrDefault(s =>
+                                s.Name.Equals(preset.TypeName, StringComparison.OrdinalIgnoreCase));
+                            if (sym == null)
+                            {
+                                try { sym = baseSym.Duplicate(preset.TypeName) as FamilySymbol; }
+                                catch { sym = null; }
+                            }
+
+                            if (sym != null)
+                            {
+                                if (!sym.IsActive) sym.Activate();
+                                TrySetBeamDimParam(sym, ["b", "width", "ширина", "bf"], MmToFeet(preset.WidthMm));
+                                TrySetBeamDimParam(sym, ["h", "height", "depth", "высота", "d"], MmToFeet(preset.HeightMm));
+                                try
+                                {
+                                    Parameter? tm = sym.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
+                                    if (tm is { IsReadOnly: false }) tm.Set(preset.Mark);
+                                }
+                                catch { }
+                            }
+                        }
+                    }
+
+                    doc.Regenerate();
+                    tx.Commit();
+                    loadedInfo = Path.GetFileNameWithoutExtension(rfaPath);
+                    return true;
+                }
+                catch
+                {
+                    if (tx.HasStarted() && !tx.HasEnded())
+                    {
+                        try { tx.RollBack(); } catch { }
+                    }
+                    return false;
+                }
+            }
+        }
+
+        private static void TrySetBeamDimParam(FamilySymbol sym, string[] names, double valueFt)
+        {
+            foreach (Parameter p in sym.Parameters)
+            {
+                if (p.IsReadOnly || p.StorageType != StorageType.Double) continue;
+                string pn = (p.Definition?.Name ?? string.Empty).Trim();
+                if (names.Any(n => pn.Equals(n, StringComparison.OrdinalIgnoreCase)))
+                {
+                    try { p.Set(valueFt); return; } catch { }
+                }
+            }
         }
 
         /// <summary>
@@ -1521,6 +1661,103 @@ namespace RevitViewPlacer
                 }
             }
             catch { }
+        }
+
+        private static bool IsPluginBeamInstance(FamilyInstance beam, Schema? schema, string customComment)
+        {
+            if (schema != null)
+            {
+                try
+                {
+                    Entity ent = beam.GetEntity(schema);
+                    if (ent.IsValid()) return true;
+                }
+                catch { }
+            }
+
+            string comment = (beam.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)?.AsString() ?? string.Empty).Trim();
+            return comment.Equals(DefaultAutoBeamComment, StringComparison.OrdinalIgnoreCase) ||
+                   (!string.IsNullOrEmpty(customComment) && comment.Equals(customComment, StringComparison.OrdinalIgnoreCase));
+        }
+
+        public static (int TotalCount, int PluginCount, int OtherCount) CountDeletableBeams(
+            Document doc,
+            string? customComment = null)
+        {
+            Schema? schema = null;
+            try { schema = Schema.Lookup(BeamStorageGuid); } catch { }
+            string trimmedCustom = (customComment ?? string.Empty).Trim();
+
+            int pluginCount = 0;
+            int otherCount = 0;
+
+            foreach (FamilyInstance beam in new FilteredElementCollector(doc)
+                .OfCategory(BuiltInCategory.OST_StructuralFraming)
+                .OfClass(typeof(FamilyInstance))
+                .Cast<FamilyInstance>()
+                .Where(b => b.SuperComponent == null))
+            {
+                if (SheetLayoutEngine.IsSitePlanElement(doc, beam)) continue;
+
+                if (IsPluginBeamInstance(beam, schema, trimmedCustom))
+                    pluginCount++;
+                else
+                    otherCount++;
+            }
+
+            return (pluginCount + otherCount, pluginCount, otherCount);
+        }
+
+        public static int DeleteAllBeams(
+            Document doc,
+            bool onlyPluginBeams,
+            string? customComment = null)
+        {
+            Schema? schema = null;
+            try { schema = Schema.Lookup(BeamStorageGuid); } catch { }
+            string trimmedCustom = (customComment ?? string.Empty).Trim();
+
+            List<ElementId> toDelete = [];
+            foreach (FamilyInstance beam in new FilteredElementCollector(doc)
+                .OfCategory(BuiltInCategory.OST_StructuralFraming)
+                .OfClass(typeof(FamilyInstance))
+                .Cast<FamilyInstance>()
+                .Where(b => b.SuperComponent == null))
+            {
+                if (SheetLayoutEngine.IsSitePlanElement(doc, beam)) continue;
+                if (onlyPluginBeams && !IsPluginBeamInstance(beam, schema, trimmedCustom)) continue;
+
+                if (beam.Pinned)
+                {
+                    try { beam.Pinned = false; } catch { }
+                }
+                toDelete.Add(beam.Id);
+            }
+
+            if (toDelete.Count == 0) return 0;
+
+            try
+            {
+                doc.Delete(toDelete);
+                return toDelete.Count;
+            }
+            catch
+            {
+                int deleted = 0;
+                foreach (ElementId id in toDelete)
+                {
+                    try
+                    {
+                        if (doc.GetElement(id) != null)
+                        {
+                            doc.Delete(id);
+                            deleted++;
+                        }
+                    }
+                    catch { }
+                }
+                return deleted;
+            }
         }
 
         /// <summary>

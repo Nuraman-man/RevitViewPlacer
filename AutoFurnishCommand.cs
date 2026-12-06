@@ -29,6 +29,26 @@ namespace RevitViewPlacer
             new WindowInteropHelper(window).Owner = uiapp.MainWindowHandle;
             window.ShowDialog();
 
+            if (window.IsDeleteAllRequested)
+            {
+                int deletedCount;
+                using (Transaction txDel = new Transaction(doc, "Удаление всей мебели в проекте"))
+                {
+                    SheetLayoutEngine.ConfigureSilentTransaction(txDel);
+                    txDel.Start();
+                    deletedCount = AutoFurnishEngine.DeleteAllFurniture(doc, window.DeleteOnlyPluginFurniture);
+                    txDel.Commit();
+                }
+
+                string scopeLabel = window.DeleteOnlyPluginFurniture
+                    ? "расставленной плагином мебели"
+                    : "всей мебели и сантехники";
+                TaskDialog.Show(
+                    "Авторасстановка мебели — Удаление",
+                    $"Удалено элементов ({scopeLabel}): {deletedCount} шт.");
+                return Result.Succeeded;
+            }
+
             if (!window.IsConfirmed)
             {
                 return Result.Cancelled;

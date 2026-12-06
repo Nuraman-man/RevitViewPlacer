@@ -1608,31 +1608,141 @@ namespace RevitViewPlacer
             return symbol;
         }
 
-        private static int DeletePreviousPluginFurniture(Document doc, ISet<ElementId>? targetLevelIds = null)
-        {
-            List<ElementId> toDelete = [];
-            BuiltInCategory[] categories =
-            [
-                BuiltInCategory.OST_Furniture,
-                BuiltInCategory.OST_FurnitureSystems,
-                BuiltInCategory.OST_Casework,
-                BuiltInCategory.OST_PlumbingFixtures,
-                BuiltInCategory.OST_SpecialityEquipment,
-                BuiltInCategory.OST_MechanicalEquipment,
-                BuiltInCategory.OST_GenericModel
-            ];
+        private static readonly BuiltInCategory[] PluginFurnitureCategories =
+        [
+            BuiltInCategory.OST_Furniture,
+            BuiltInCategory.OST_FurnitureSystems,
+            BuiltInCategory.OST_Casework,
+            BuiltInCategory.OST_PlumbingFixtures,
+            BuiltInCategory.OST_SpecialityEquipment,
+            BuiltInCategory.OST_MechanicalEquipment,
+            BuiltInCategory.OST_GenericModel
+        ];
 
-            ElementMulticategoryFilter filter = new ElementMulticategoryFilter(categories);
+        private static readonly HashSet<long> GeneralFurnitureCategoryIds =
+        [
+            (long)BuiltInCategory.OST_Furniture,
+            (long)BuiltInCategory.OST_FurnitureSystems,
+            (long)BuiltInCategory.OST_Casework,
+            (long)BuiltInCategory.OST_PlumbingFixtures,
+            (long)BuiltInCategory.OST_SpecialityEquipment
+        ];
+
+        private static bool IsPluginMarkedFurniture(FamilyInstance fi)
+        {
+            string? comment = fi.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)?.AsString();
+            return string.Equals(comment, PluginMarkerComment, StringComparison.Ordinal);
+        }
+
+        private static bool IsGeneralFurnitureInstance(Document doc, FamilyInstance fi)
+        {
+            if (fi.SuperComponent != null) return false;
+            if (fi.Category == null) return false;
+            if (!GeneralFurnitureCategoryIds.Contains(fi.Category.Id.Value)) return false;
+            if (SheetLayoutEngine.IsSitePlanElement(doc, fi)) return false;
+            return true;
+        }
+
+        public static (int TotalCount, int PluginCount, int OtherFurnitureCount) CountDeletableFurniture(Document doc)
+        {
+            ElementMulticategoryFilter filter = new ElementMulticategoryFilter(PluginFurnitureCategories);
             List<FamilyInstance> instances = new FilteredElementCollector(doc)
                 .WherePasses(filter)
                 .WhereElementIsNotElementType()
                 .OfType<FamilyInstance>()
+                .Where(fi => fi.SuperComponent == null)
+                .ToList();
+
+            int pluginCount = 0;
+            int otherCount = 0;
+
+            foreach (FamilyInstance fi in instances)
+            {
+                if (IsPluginMarkedFurniture(fi))
+                {
+                    pluginCount++;
+                }
+                else if (IsGeneralFurnitureInstance(doc, fi))
+                {
+                    otherCount++;
+                }
+            }
+
+            return (pluginCount + otherCount, pluginCount, otherCount);
+        }
+
+        public static int DeleteAllFurniture(Document doc, bool onlyPluginFurniture)
+        {
+            if (onlyPluginFurniture)
+            {
+                return DeletePreviousPluginFurniture(doc, targetLevelIds: null);
+            }
+
+            ElementMulticategoryFilter filter = new ElementMulticategoryFilter(PluginFurnitureCategories);
+            List<FamilyInstance> instances = new FilteredElementCollector(doc)
+                .WherePasses(filter)
+                .WhereElementIsNotElementType()
+                .OfType<FamilyInstance>()
+                .Where(fi => fi.SuperComponent == null)
+                .ToList();
+
+            List<ElementId> toDelete = [];
+            foreach (FamilyInstance fi in instances)
+            {
+                if (IsPluginMarkedFurniture(fi) || IsGeneralFurnitureInstance(doc, fi))
+                {
+                    if (fi.Pinned)
+                    {
+                        try { fi.Pinned = false; } catch { }
+                    }
+                    toDelete.Add(fi.Id);
+                }
+            }
+
+            if (toDelete.Count == 0)
+            {
+                return 0;
+            }
+
+            try
+            {
+                doc.Delete(toDelete);
+                return toDelete.Count;
+            }
+            catch
+            {
+                int deleted = 0;
+                foreach (ElementId id in toDelete)
+                {
+                    try
+                    {
+                        if (doc.GetElement(id) != null)
+                        {
+                            doc.Delete(id);
+                            deleted++;
+                        }
+                    }
+                    catch { }
+                }
+                return deleted;
+            }
+        }
+
+        private static int DeletePreviousPluginFurniture(Document doc, ISet<ElementId>? targetLevelIds = null)
+        {
+            List<ElementId> toDelete = [];
+
+            ElementMulticategoryFilter filter = new ElementMulticategoryFilter(PluginFurnitureCategories);
+            List<FamilyInstance> instances = new FilteredElementCollector(doc)
+                .WherePasses(filter)
+                .WhereElementIsNotElementType()
+                .OfType<FamilyInstance>()
+                .Where(fi => fi.SuperComponent == null)
                 .ToList();
 
             foreach (FamilyInstance fi in instances)
             {
-                string? comment = fi.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)?.AsString();
-                if (!string.Equals(comment, PluginMarkerComment, StringComparison.Ordinal))
+                if (!IsPluginMarkedFurniture(fi))
                 {
                     continue;
                 }
@@ -1653,6 +1763,10 @@ namespace RevitViewPlacer
                     }
                 }
 
+                if (fi.Pinned)
+                {
+                    try { fi.Pinned = false; } catch { }
+                }
                 toDelete.Add(fi.Id);
             }
 

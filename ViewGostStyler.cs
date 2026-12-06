@@ -365,25 +365,6 @@ namespace RevitViewPlacer
         {
             try
             {
-                BuiltInCategory[] structuralCutCats =
-                [
-                    BuiltInCategory.OST_Walls,
-                    BuiltInCategory.OST_Floors,
-                    BuiltInCategory.OST_Roofs,
-                    BuiltInCategory.OST_StructuralFraming,
-                    BuiltInCategory.OST_StructuralColumns,
-                    BuiltInCategory.OST_StructuralFoundation,
-                    BuiltInCategory.OST_Stairs,
-                    BuiltInCategory.OST_Columns,
-                    BuiltInCategory.OST_Ceilings
-                ];
-
-                OverrideGraphicSettings cutOgs = new OverrideGraphicSettings();
-                cutOgs.SetCutLineWeight(4);
-                cutOgs.SetProjectionLineWeight(1);
-
-                // Находим сплошную заливку (SolidFill), чтобы разрезанные плиты, стены и кровля
-                // чётко выделялись тёмно-графитовым сечением на фоне белого дальнего плана
                 FillPatternElement? solidFill = new FilteredElementCollector(doc)
                     .OfClass(typeof(FillPatternElement))
                     .Cast<FillPatternElement>()
@@ -393,26 +374,89 @@ namespace RevitViewPlacer
                         catch { return false; }
                     });
 
+                // Колонны и ригели — сплошная чёрная заливка
+                OverrideGraphicSettings blackFrameOgs = new OverrideGraphicSettings();
+                blackFrameOgs.SetCutLineWeight(4);
+                blackFrameOgs.SetProjectionLineWeight(2);
                 if (solidFill != null)
                 {
                     try
                     {
-                        cutOgs.SetCutForegroundPatternId(solidFill.Id);
-                        cutOgs.SetCutForegroundPatternColor(new Color(78, 84, 94));
-                        cutOgs.SetCutForegroundPatternVisible(true);
+                        blackFrameOgs.SetCutForegroundPatternId(solidFill.Id);
+                        blackFrameOgs.SetCutForegroundPatternColor(new Color(0, 0, 0));
+                        blackFrameOgs.SetCutForegroundPatternVisible(true);
+                        blackFrameOgs.SetSurfaceForegroundPatternId(solidFill.Id);
+                        blackFrameOgs.SetSurfaceForegroundPatternColor(new Color(0, 0, 0));
+                        blackFrameOgs.SetSurfaceForegroundPatternVisible(true);
                     }
                     catch { }
                 }
 
-                foreach (BuiltInCategory cat in structuralCutCats)
+                foreach (BuiltInCategory cat in new[]
+                {
+                    BuiltInCategory.OST_StructuralFraming,
+                    BuiltInCategory.OST_StructuralColumns,
+                    BuiltInCategory.OST_Columns
+                })
                 {
                     try
                     {
                         ElementId catId = new ElementId(cat);
                         if (sectionView.IsCategoryOverridable(catId))
-                        {
-                            sectionView.SetCategoryOverrides(catId, cutOgs);
-                        }
+                            sectionView.SetCategoryOverrides(catId, blackFrameOgs);
+                    }
+                    catch { }
+                }
+
+                // Полы (перекрытия), кровля и потолок — серая заливка, как у кровли
+                OverrideGraphicSettings graySlabRoofOgs = new OverrideGraphicSettings();
+                graySlabRoofOgs.SetCutLineWeight(2);
+                graySlabRoofOgs.SetProjectionLineWeight(1);
+                if (solidFill != null)
+                {
+                    try
+                    {
+                        graySlabRoofOgs.SetCutForegroundPatternId(solidFill.Id);
+                        graySlabRoofOgs.SetCutForegroundPatternColor(new Color(155, 155, 155));
+                        graySlabRoofOgs.SetCutForegroundPatternVisible(true);
+                    }
+                    catch { }
+                }
+                graySlabRoofOgs.SetSurfaceTransparency(35);
+
+                foreach (BuiltInCategory cat in new[]
+                {
+                    BuiltInCategory.OST_Floors,
+                    BuiltInCategory.OST_Roofs,
+                    BuiltInCategory.OST_Ceilings
+                })
+                {
+                    try
+                    {
+                        ElementId catId = new ElementId(cat);
+                        if (sectionView.IsCategoryOverridable(catId))
+                            sectionView.SetCategoryOverrides(catId, graySlabRoofOgs);
+                    }
+                    catch { }
+                }
+
+                // Стены, фундамент, лестницы — жирный контур сечения без сплошной чёрной заливки
+                OverrideGraphicSettings contourOgs = new OverrideGraphicSettings();
+                contourOgs.SetCutLineWeight(4);
+                contourOgs.SetProjectionLineWeight(1);
+
+                foreach (BuiltInCategory cat in new[]
+                {
+                    BuiltInCategory.OST_Walls,
+                    BuiltInCategory.OST_StructuralFoundation,
+                    BuiltInCategory.OST_Stairs
+                })
+                {
+                    try
+                    {
+                        ElementId catId = new ElementId(cat);
+                        if (sectionView.IsCategoryOverridable(catId))
+                            sectionView.SetCategoryOverrides(catId, contourOgs);
                     }
                     catch { }
                 }
@@ -1605,17 +1649,16 @@ namespace RevitViewPlacer
                 double topPadFt = (isSection ? 58.0 : 35.0) * scaleFt;
 
                 BoundingBoxXYZ curCb = view.CropBox;
-                // КРИТИЧНО: для РАЗРЕЗА (isSection == true) секущая плоскость ВСЕГДА должна лежать на local Z = 0.0!
-                // Если у ранее сломанного разреза (от старой версии плагина) curCb.Max.Z улетел на +500 м наружу,
-                // принудительно возвращаем maxZ = 0.0 и гарантируем отрицательный minZ (глубина взгляда внутрь здания)!
                 double minZ;
                 double maxZ;
                 if (isSection)
                 {
                     double farOff = view.get_Parameter(BuiltInParameter.VIEWER_BOUND_OFFSET_FAR)?.AsDouble() ?? (15000.0 * MmToFeet);
                     if (farOff < 1500.0 * MmToFeet) farOff = 15000.0 * MmToFeet;
-                    maxZ = Math.Abs(curCb.Max.Z) > 0.01 ? 0.0 : curCb.Max.Z;
-                    minZ = curCb.Min.Z < -0.5 ? Math.Min(curCb.Min.Z, maxZ - (1500.0 * MmToFeet)) : (maxZ - farOff);
+                    maxZ = curCb.Max.Z > (50000.0 * MmToFeet) ? 0.0 : curCb.Max.Z;
+                    minZ = curCb.Min.Z < (maxZ - (500.0 * MmToFeet))
+                        ? Math.Min(curCb.Min.Z, maxZ - (1500.0 * MmToFeet))
+                        : (maxZ - farOff);
                 }
                 else
                 {

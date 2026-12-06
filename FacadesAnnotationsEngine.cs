@@ -372,60 +372,42 @@ namespace RevitViewPlacer
             bool addAxisDimensions)
         {
             HashSet<long> allowedIds = spec.PerpendicularGrids.Select(g => g.Id.Value).ToHashSet();
+            List<ElementId> gridsToUnhide = [];
             List<ElementId> gridsToHide = [];
             List<(Grid Grid, double U)> visibleGrids = [];
 
-            foreach (Grid g in new FilteredElementCollector(doc, facade.Id).OfClass(typeof(Grid)).Cast<Grid>())
+            foreach (Grid g in new FilteredElementCollector(doc).OfClass(typeof(Grid)).Cast<Grid>().Where(x => !x.ViewSpecific))
             {
-                if (!allowedIds.Contains(g.Id.Value))
+                if (allowedIds.Contains(g.Id.Value))
                 {
-                    if (g.CanBeHidden(facade)) gridsToHide.Add(g.Id);
-                    continue;
+                    if (g.IsHidden(facade)) gridsToUnhide.Add(g.Id);
+                    if (g.Curve is not Line gl) continue;
+                    XYZ mid = (gl.GetEndPoint(0) + gl.GetEndPoint(1)) * 0.5;
+                    double uPos = (mid - origin).DotProduct(rightDir);
+                    visibleGrids.Add((g, uPos));
                 }
-
-                if (g.Curve is not Line gl) continue;
-                XYZ mid = (gl.GetEndPoint(0) + gl.GetEndPoint(1)) * 0.5;
-                double uPos = (mid - origin).DotProduct(rightDir);
-                visibleGrids.Add((g, uPos));
+                else if (!g.IsHidden(facade) && g.CanBeHidden(facade))
+                {
+                    gridsToHide.Add(g.Id);
+                }
             }
 
+            if (gridsToUnhide.Count > 0)
+            {
+                try { facade.UnhideElements(gridsToUnhide); } catch { }
+            }
             if (gridsToHide.Count > 0)
             {
                 try { facade.HideElements(gridsToHide); } catch { }
             }
 
-            visibleGrids = visibleGrids.OrderBy(x => x.U).ToList();
-
-            // Если осей больше 2 — оставляем крайние и характерные по границам фасада (с шагом >= 1500 мм, чтобы пузыри не наезжали)
-            List<(Grid Grid, double U)> cleanGrids = [];
-            double minGridGapFt = Math.Max(MmToFeet(1000.0), 10.0 * scaleFt);
-            for (int i = 0; i < visibleGrids.Count; i++)
-            {
-                var item = visibleGrids[i];
-                bool isExtreme = (i == 0 || i == visibleGrids.Count - 1);
-                if (isExtreme)
-                {
-                    if (cleanGrids.Count > 0 && i == visibleGrids.Count - 1 && (item.U - cleanGrids[^1].U) < minGridGapFt && cleanGrids.Count > 1)
-                    {
-                        // Крайняя правая ось приоритетнее предпоследней
-                        if (cleanGrids[^1].Grid.CanBeHidden(facade))
-                            try { facade.HideElements([cleanGrids[^1].Grid.Id]); } catch { }
-                        cleanGrids.RemoveAt(cleanGrids.Count - 1);
-                    }
-                    cleanGrids.Add(item);
-                }
-                else if (cleanGrids.Count == 0 || (item.U - cleanGrids[^1].U) >= minGridGapFt)
-                {
-                    cleanGrids.Add(item);
-                }
-                else if (item.Grid.CanBeHidden(facade))
-                {
-                    try { facade.HideElements([item.Grid.Id]); } catch { }
-                }
-            }
+            // Сохраняем ВСЕ перпендикулярные оси фасада (ни одну ось не скрываем; сближенные кружки отводим флажком-выноской)
+            List<(Grid Grid, double U)> cleanGrids = visibleGrids.OrderBy(x => x.U).ToList();
 
             double vBottom = (groundZ - origin.Z) - (28.0 * scaleFt);
             double vTop = (roofZ - origin.Z) + (6.0 * scaleFt);
+            double minBubbleDist = 9.5 * scaleFt;
+            double lastBubbleU = double.MinValue;
 
             foreach (var (g, uPos) in cleanGrids)
             {
@@ -439,6 +421,36 @@ namespace RevitViewPlacer
                     // Пузырь строго внизу ниже линии земли!
                     g.ShowBubbleInView(DatumEnds.End0, facade);
                     g.HideBubbleInView(DatumEnds.End1, facade);
+
+                    if (uPos - lastBubbleU < minBubbleDist)
+                    {
+                        double shiftedU = lastBubbleU + minBubbleDist;
+                        double du = shiftedU - uPos;
+                        try
+                        {
+                            Leader? leader = g.GetLeader(DatumEnds.End0, facade) ?? g.AddLeader(DatumEnds.End0, facade);
+                            if (leader != null)
+                            {
+                                XYZ anc = leader.Anchor;
+                                leader.Elbow = anc + (du * rightDir) - ((3.0 * scaleFt) * upDir);
+                                leader.End = anc + (du * rightDir) - ((6.5 * scaleFt) * upDir);
+                                g.SetLeader(DatumEnds.End0, facade, leader);
+                                lastBubbleU = shiftedU;
+                            }
+                            else
+                            {
+                                lastBubbleU = uPos;
+                            }
+                        }
+                        catch
+                        {
+                            lastBubbleU = uPos;
+                        }
+                    }
+                    else
+                    {
+                        lastBubbleU = uPos;
+                    }
                 }
                 catch { }
             }

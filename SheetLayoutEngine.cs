@@ -65,6 +65,8 @@ namespace RevitViewPlacer
             double maxX = double.MinValue, maxY = double.MinValue, maxZ = double.MinValue;
             bool foundAny = false;
 
+            List<BoundingBoxXYZ> collectedBoxes = [];
+
             foreach (BuiltInCategory bic in buildingCategories)
             {
                 List<Element> elems = new FilteredElementCollector(doc)
@@ -85,13 +87,14 @@ namespace RevitViewPlacer
                         continue;
                     }
 
-                    minX = Math.Min(minX, bb.Min.X);
-                    minY = Math.Min(minY, bb.Min.Y);
-                    minZ = Math.Min(minZ, bb.Min.Z);
-                    maxX = Math.Max(maxX, bb.Max.X);
-                    maxY = Math.Max(maxY, bb.Max.Y);
-                    maxZ = Math.Max(maxZ, bb.Max.Z);
-                    foundAny = true;
+                    if (!double.IsFinite(bb.Min.X) || !double.IsFinite(bb.Max.X) ||
+                        !double.IsFinite(bb.Min.Y) || !double.IsFinite(bb.Max.Y) ||
+                        !double.IsFinite(bb.Min.Z) || !double.IsFinite(bb.Max.Z))
+                    {
+                        continue;
+                    }
+
+                    collectedBoxes.Add(bb);
                 }
             }
 
@@ -111,6 +114,53 @@ namespace RevitViewPlacer
                     continue;
                 }
 
+                if (!double.IsFinite(bb.Min.X) || !double.IsFinite(bb.Max.X) ||
+                    !double.IsFinite(bb.Min.Y) || !double.IsFinite(bb.Max.Y) ||
+                    !double.IsFinite(bb.Min.Z) || !double.IsFinite(bb.Max.Z))
+                {
+                    continue;
+                }
+
+                collectedBoxes.Add(bb);
+            }
+
+            if (collectedBoxes.Count == 0)
+            {
+                return null;
+            }
+
+            // Отсекаем только откровенно далёкий «мусор» (> 250 м от основного ядра модели),
+            // чтобы случайный элемент в километре от здания не раздувал CropBox и не уводил разрез за пределы здания
+            List<BoundingBoxXYZ> filteredBoxes = collectedBoxes;
+            if (collectedBoxes.Count >= 20)
+            {
+                List<double> midXs = collectedBoxes.Select(b => (b.Min.X + b.Max.X) * 0.5).OrderBy(v => v).ToList();
+                List<double> midYs = collectedBoxes.Select(b => (b.Min.Y + b.Max.Y) * 0.5).OrderBy(v => v).ToList();
+                int p05 = Math.Max(0, (int)(midXs.Count * 0.05));
+                int p95 = Math.Min(midXs.Count - 1, (int)(midXs.Count * 0.95));
+                double marginOutlier = 250000.0 * MmToFeet; // 250 м запас от 90%-ядра здания
+                double allowMinX = midXs[p05] - marginOutlier;
+                double allowMaxX = midXs[p95] + marginOutlier;
+                double allowMinY = midYs[p05] - marginOutlier;
+                double allowMaxY = midYs[p95] + marginOutlier;
+
+                List<BoundingBoxXYZ> inliers = collectedBoxes
+                    .Where(b =>
+                    {
+                        double mx = (b.Min.X + b.Max.X) * 0.5;
+                        double my = (b.Min.Y + b.Max.Y) * 0.5;
+                        return mx >= allowMinX && mx <= allowMaxX && my >= allowMinY && my <= allowMaxY;
+                    })
+                    .ToList();
+
+                if (inliers.Count >= 5)
+                {
+                    filteredBoxes = inliers;
+                }
+            }
+
+            foreach (BoundingBoxXYZ bb in filteredBoxes)
+            {
                 minX = Math.Min(minX, bb.Min.X);
                 minY = Math.Min(minY, bb.Min.Y);
                 minZ = Math.Min(minZ, bb.Min.Z);
@@ -751,16 +801,25 @@ namespace RevitViewPlacer
         /// Настраивает транзакцию Revit на автоматическое подавление всплывающих предупреждений
         /// (например, «Выделенные перекрытия пересекаются» и др.), чтобы окна ошибок не прерывали работу плагина.
         /// </summary>
-        public static void ConfigureSilentTransaction(Transaction tx)
+        public static void ConfigureSilentTransaction(Transaction tx, bool rollbackOnUnresolvableError = false, List<string>? capturedErrors = null)
         {
             FailureHandlingOptions options = tx.GetFailureHandlingOptions();
-            options.SetFailuresPreprocessor(new SilentFailuresPreprocessor());
+            options.SetFailuresPreprocessor(new SilentFailuresPreprocessor(rollbackOnUnresolvableError, capturedErrors));
             options.SetClearAfterRollback(true);
             tx.SetFailureHandlingOptions(options);
         }
 
         private sealed class SilentFailuresPreprocessor : IFailuresPreprocessor
         {
+            private readonly bool _rollbackOnUnresolvableError;
+            private readonly List<string>? _capturedErrors;
+
+            public SilentFailuresPreprocessor(bool rollbackOnUnresolvableError = false, List<string>? capturedErrors = null)
+            {
+                _rollbackOnUnresolvableError = rollbackOnUnresolvableError;
+                _capturedErrors = capturedErrors;
+            }
+
             public FailureProcessingResult PreprocessFailures(FailuresAccessor failuresAccessor)
             {
                 IList<FailureMessageAccessor> failures = failuresAccessor.GetFailureMessages();
@@ -769,24 +828,50 @@ namespace RevitViewPlacer
                     return FailureProcessingResult.Continue;
                 }
 
+                bool resolvedAny = false;
+                bool hasUnresolvedError = false;
+
                 foreach (FailureMessageAccessor fma in failures)
                 {
                     FailureSeverity severity = fma.GetSeverity();
                     if (severity == FailureSeverity.Warning)
                     {
-                        failuresAccessor.DeleteWarning(fma);
+                        try { failuresAccessor.DeleteWarning(fma); } catch { }
                     }
-                    else if (fma.HasResolutions())
+                    else if (severity == FailureSeverity.Error)
                     {
-                        try
+                        string desc = string.Empty;
+                        try { desc = fma.GetDescriptionText(); } catch { }
+
+                        if (fma.HasResolutions())
                         {
-                            failuresAccessor.ResolveFailure(fma);
+                            try
+                            {
+                                failuresAccessor.ResolveFailure(fma);
+                                resolvedAny = true;
+                            }
+                            catch
+                            {
+                                hasUnresolvedError = true;
+                                if (!string.IsNullOrWhiteSpace(desc)) _capturedErrors?.Add(desc);
+                            }
                         }
-                        catch
+                        else
                         {
-                            // Пропускаем, если стандартное разрешение неприменимо
+                            hasUnresolvedError = true;
+                            if (!string.IsNullOrWhiteSpace(desc)) _capturedErrors?.Add(desc);
                         }
                     }
+                }
+
+                if (hasUnresolvedError && _rollbackOnUnresolvableError)
+                {
+                    return FailureProcessingResult.ProceedWithRollBack;
+                }
+
+                if (resolvedAny)
+                {
+                    return FailureProcessingResult.ProceedWithCommit;
                 }
 
                 return FailureProcessingResult.Continue;

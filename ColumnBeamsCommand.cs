@@ -36,8 +36,13 @@ namespace RevitViewPlacer
 
             try
             {
-                // 1. Собираем доступные типы балок (OST_StructuralFraming)
+                // 1. Собираем доступные типы балок (OST_StructuralFraming); если не загружены — автозагружаем из библиотеки Revit!
                 List<BeamTypeOption> beamTypes = ColumnBeamsEngine.CollectBeamTypes(doc);
+                if (beamTypes.Count == 0 && ColumnBeamsEngine.TryAutoLoadDefaultBeamFamily(doc, out _))
+                {
+                    beamTypes = ColumnBeamsEngine.CollectBeamTypes(doc);
+                }
+
                 if (beamTypes.Count == 0)
                 {
                     TaskDialog.Show(
@@ -54,6 +59,7 @@ namespace RevitViewPlacer
 
                 // 3. Показываем WPF-окно выбора типа балки и параметров
                 ColumnBeamsWindow window = new ColumnBeamsWindow(
+                    doc,
                     beamTypes,
                     settings,
                     selectedStructCols,
@@ -61,6 +67,29 @@ namespace RevitViewPlacer
                     doc.ActiveView?.Name);
                 new WindowInteropHelper(window).Owner = uiapp.MainWindowHandle;
                 window.ShowDialog();
+
+                if (window.IsDeleteAllRequested)
+                {
+                    int deletedCount;
+                    using (Transaction txDel = new Transaction(doc, "Удаление всех ригелей в проекте"))
+                    {
+                        SheetLayoutEngine.ConfigureSilentTransaction(txDel);
+                        txDel.Start();
+                        deletedCount = ColumnBeamsEngine.DeleteAllBeams(
+                            doc,
+                            window.DeleteOnlyPluginBeams,
+                            window.ResultSettings.BeamComment);
+                        txDel.Commit();
+                    }
+
+                    string scopeLabel = window.DeleteOnlyPluginBeams
+                        ? "созданных плагином ригелей"
+                        : "всех ригелей и балок";
+                    TaskDialog.Show(
+                        "Ригели по колоннам — Удаление",
+                        $"Удалено элементов ({scopeLabel}): {deletedCount} шт.");
+                    return Result.Succeeded;
+                }
 
                 if (!window.IsConfirmed || window.SelectedBeamSymbolId == ElementId.InvalidElementId)
                 {

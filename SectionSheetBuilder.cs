@@ -79,7 +79,7 @@ namespace RevitViewPlacer
                 Regex.IsMatch(s.Name, @"(?:1[-–—]1|1\b|Продольн)", RegexOptions.IgnoreCase));
 
             // Если старый авто-разрез (АР_Разрез 1–1) имеет секущую плоскость вне здания (например, после старого бага), пересоздаём его!
-            if (existingSec1 != null && createSec1 && IsBrokenAutoSectionOutsideBuilding(existingSec1, buildingBox))
+            if (existingSec1 != null && createSec1 && IsBrokenAutoSectionOutsideBuilding(doc, existingSec1, buildingBox))
             {
                 if (TryDeleteViewSafely(doc, existingSec1))
                 {
@@ -121,7 +121,7 @@ namespace RevitViewPlacer
             ViewSection? existingSec2 = existingSections.FirstOrDefault(s =>
                 Regex.IsMatch(s.Name, @"(?:2[-–—]2|2\b|Поперечн)", RegexOptions.IgnoreCase));
 
-            if (existingSec2 != null && createSec2 && IsBrokenAutoSectionOutsideBuilding(existingSec2, buildingBox))
+            if (existingSec2 != null && createSec2 && IsBrokenAutoSectionOutsideBuilding(doc, existingSec2, buildingBox))
             {
                 if (TryDeleteViewSafely(doc, existingSec2))
                 {
@@ -163,10 +163,71 @@ namespace RevitViewPlacer
         }
 
         /// <summary>
-        /// Проверяет, вылетела ли реальная секущая плоскость автосозданного разреза «АР_Разрез ...» за габариты здания
-        /// (включая случай старого бага, когда sec.Origin остался в здании, а CropBox.Max.Z улетел на +500 м наружу!).
+        /// Вычисляет габариты верхней (высотной) части здания для многоэтажных зданий со стилобатом (башня + стилобат),
+        /// чтобы секущая плоскость разреза ГАРАНТИРОВАННО проходила внутри башни, а не по краю стилобата перед фасадом!
         /// </summary>
-        private static bool IsBrokenAutoSectionOutsideBuilding(ViewSection sec, BoundingBoxXYZ bBox)
+        private static BoundingBoxXYZ? ComputeUpperMassBoundingBox(Document doc, BoundingBoxXYZ bBox)
+        {
+            double totalH = bBox.Max.Z - bBox.Min.Z;
+            if (totalH < 9000.0 * MmToFeet)
+            {
+                return null;
+            }
+
+            double upperThresholdZ = bBox.Min.Z + (totalH * 0.45);
+            double minX = double.MaxValue, minY = double.MaxValue, minZ = double.MaxValue;
+            double maxX = double.MinValue, maxY = double.MinValue, maxZ = double.MinValue;
+            int count = 0;
+
+            try
+            {
+                ElementFilter filter = new LogicalOrFilter(new List<ElementFilter>
+                {
+                    new ElementCategoryFilter(BuiltInCategory.OST_Floors),
+                    new ElementCategoryFilter(BuiltInCategory.OST_Walls),
+                    new ElementCategoryFilter(BuiltInCategory.OST_StructuralColumns),
+                    new ElementCategoryFilter(BuiltInCategory.OST_Columns)
+                });
+
+                foreach (Element el in new FilteredElementCollector(doc)
+                    .WhereElementIsNotElementType()
+                    .WherePasses(filter))
+                {
+                    if (SheetLayoutEngine.IsSitePlanElement(doc, el)) continue;
+                    if (el is Wall w && w.WallType?.Kind == WallKind.Curtain) continue;
+
+                    BoundingBoxXYZ? bb = el.get_BoundingBox(null);
+                    if (bb == null) continue;
+                    if (bb.Max.Z < upperThresholdZ) continue;
+
+                    minX = Math.Min(minX, bb.Min.X);
+                    minY = Math.Min(minY, bb.Min.Y);
+                    minZ = Math.Min(minZ, bb.Min.Z);
+                    maxX = Math.Max(maxX, bb.Max.X);
+                    maxY = Math.Max(maxY, bb.Max.Y);
+                    maxZ = Math.Max(maxZ, bb.Max.Z);
+                    count++;
+                }
+            }
+            catch { }
+
+            if (count < 2 || (maxX - minX) < (3000.0 * MmToFeet) || (maxY - minY) < (3000.0 * MmToFeet))
+            {
+                return null;
+            }
+
+            return new BoundingBoxXYZ
+            {
+                Min = new XYZ(minX, minY, minZ),
+                Max = new XYZ(maxX, maxY, maxZ)
+            };
+        }
+
+        /// <summary>
+        /// Проверяет, вылетела ли реальная секущая плоскость автосозданного разреза «АР_Разрез ...» за габариты здания
+        /// (включая случай старого бага +500 м или промах мимо высотной башни, когда разрез показывает фасад башни).
+        /// </summary>
+        private static bool IsBrokenAutoSectionOutsideBuilding(Document doc, ViewSection sec, BoundingBoxXYZ bBox)
         {
             if (sec.Name == null || !sec.Name.StartsWith("АР_Разрез", StringComparison.OrdinalIgnoreCase))
             {
@@ -178,8 +239,8 @@ namespace RevitViewPlacer
                 BoundingBoxXYZ? cb = sec.CropBox;
                 if (cb == null) return true;
 
-                // Если Max.Z оторван от локального 0 (старый баг +500 м) или Min.Z >= 0 — разрез сломан!
-                if (Math.Abs(cb.Max.Z) > (500.0 * MmToFeet) || cb.Min.Z >= -(200.0 * MmToFeet))
+                // Если глубина вырождена — разрез сломан
+                if (cb.Max.Z - cb.Min.Z < (200.0 * MmToFeet))
                 {
                     return true;
                 }
@@ -188,24 +249,41 @@ namespace RevitViewPlacer
                 XYZ actualCutPt = cb.Transform.OfPoint(new XYZ(0.0, 0.0, cb.Max.Z));
                 XYZ viewDir = sec.ViewDirection.Normalize();
 
-                XYZ[] corners =
-                [
-                    new XYZ(bBox.Min.X, bBox.Min.Y, 0), new XYZ(bBox.Max.X, bBox.Min.Y, 0),
-                    new XYZ(bBox.Max.X, bBox.Max.Y, 0), new XYZ(bBox.Min.X, bBox.Max.Y, 0)
-                ];
-
-                double minProj = double.MaxValue;
-                double maxProj = double.MinValue;
-                foreach (XYZ c in corners)
+                bool MissesBox(BoundingBoxXYZ box, double marginFt)
                 {
-                    double p = (c - actualCutPt).DotProduct(viewDir);
-                    minProj = Math.Min(minProj, p);
-                    maxProj = Math.Max(maxProj, p);
+                    XYZ[] corners =
+                    [
+                        new XYZ(box.Min.X, box.Min.Y, 0), new XYZ(box.Max.X, box.Min.Y, 0),
+                        new XYZ(box.Max.X, box.Max.Y, 0), new XYZ(box.Min.X, box.Max.Y, 0)
+                    ];
+
+                    double minProj = double.MaxValue;
+                    double maxProj = double.MinValue;
+                    foreach (XYZ c in corners)
+                    {
+                        double p = (c - actualCutPt).DotProduct(viewDir);
+                        minProj = Math.Min(minProj, p);
+                        maxProj = Math.Max(maxProj, p);
+                    }
+
+                    // Секущая плоскость должна строго пересекать тело объёма (0 строго внутри [minProj .. maxProj])
+                    return (minProj > -marginFt) || (maxProj < marginFt);
                 }
 
-                // Секущая плоскость должна строго пересекать тело здания (0 строго внутри [minProj .. maxProj])
-                double margin = 300.0 * MmToFeet;
-                return (minProj > -margin) || (maxProj < margin);
+                if (MissesBox(bBox, 300.0 * MmToFeet))
+                {
+                    return true;
+                }
+
+                // Для высотного здания со стилобатом: если авто-разрез прошёл только по стилобату перед башней
+                // (и в итоге показывает фасад башни вместо разреза) — пересоздаём его строго через башню!
+                BoundingBoxXYZ? upperBox = ComputeUpperMassBoundingBox(doc, bBox);
+                if (upperBox != null && MissesBox(upperBox, 800.0 * MmToFeet))
+                {
+                    return true;
+                }
+
+                return false;
             }
             catch
             {
@@ -231,9 +309,10 @@ namespace RevitViewPlacer
         }
 
         /// <summary>
-        /// Подбирает оптимальную точку секущей плоскости внутри здания:
-        /// 1) для главного разреза (preferStairs = true) — через лестничную клетку (ГОСТ 21.501);
-        /// 2) иначе сканирует сечения в зоне [20%..80%] и выбирает плоскость, реально рассекающую максимум стен и перекрытий.
+        /// Подбирает оптимальную точку секущей плоскости строго внутри тела здания (в т.ч. через высотную башню + стилобат):
+        /// 1) для главного разреза (preferStairs = true) — через внутреннюю многоэтажную лестничную клетку (НЕ крыльцо!);
+        /// 2) иначе сканирует 31 сечение строго внутри ядра/башни и выбирает плоскость, реально рассекающую максимум
+        ///    этажных перекрытий и несущих стен (исключая скольжение по наружному витражу/фасаду!).
         /// </summary>
         private static XYZ FindBestSectionCutPoint(
             Document doc,
@@ -241,14 +320,44 @@ namespace RevitViewPlacer
             XYZ alongDir,
             bool preferStairs)
         {
-            double cx = (bBox.Min.X + bBox.Max.X) * 0.5;
-            double cy = (bBox.Min.Y + bBox.Max.Y) * 0.5;
+            BoundingBoxXYZ? upperBox = ComputeUpperMassBoundingBox(doc, bBox);
+            BoundingBoxXYZ primaryBox = upperBox ?? bBox;
+
+            double cx = (primaryBox.Min.X + primaryBox.Max.X) * 0.5;
+            double cy = (primaryBox.Min.Y + primaryBox.Max.Y) * 0.5;
             XYZ fallbackCenter = new XYZ(cx, cy, bBox.Min.Z);
 
             XYZ u = new XYZ(alongDir.X, alongDir.Y, 0.0).Normalize();
             XYZ normal = new XYZ(-u.Y, u.X, 0.0).Normalize(); // перпендикуляр к плоскости разреза
 
-            // 1. Поиск лестничной клетки в здании
+            static (double Min, double Max) ProjectBoxRange(BoundingBoxXYZ box, XYZ dir)
+            {
+                double p0 = new XYZ(box.Min.X, box.Min.Y, 0).DotProduct(dir);
+                double p1 = new XYZ(box.Max.X, box.Min.Y, 0).DotProduct(dir);
+                double p2 = new XYZ(box.Max.X, box.Max.Y, 0).DotProduct(dir);
+                double p3 = new XYZ(box.Min.X, box.Max.Y, 0).DotProduct(dir);
+                return (Math.Min(Math.Min(p0, p1), Math.Min(p2, p3)), Math.Max(Math.Max(p0, p1), Math.Max(p2, p3)));
+            }
+
+            (double coreMinRaw, double coreMaxRaw) = ProjectBoxRange(primaryBox, normal);
+            double coreSpan = coreMaxRaw - coreMinRaw;
+            if (coreSpan < 1.0)
+            {
+                return fallbackCenter;
+            }
+
+            double insetN = Math.Min(1500.0 * MmToFeet, coreSpan * 0.20);
+            double coreMinN = coreMinRaw + insetN;
+            double coreMaxN = coreMaxRaw - insetN;
+            if (coreMaxN <= coreMinN)
+            {
+                coreMinN = coreMinRaw + (coreSpan * 0.20);
+                coreMaxN = coreMaxRaw - (coreSpan * 0.20);
+            }
+            double coreCenterN = (coreMinN + coreMaxN) * 0.5;
+            double totalHeight = Math.Max(3000.0 * MmToFeet, bBox.Max.Z - bBox.Min.Z);
+
+            // 1. Поиск ВНУТРЕННЕЙ лестничной клетки (исключаем наружные крыльца и низкие лестницы вне ядра башни!)
             if (preferStairs)
             {
                 try
@@ -259,22 +368,36 @@ namespace RevitViewPlacer
                         .Where(s => !SheetLayoutEngine.IsSitePlanElement(doc, s))
                         .ToList();
 
+                    double minStairHeight = totalHeight > (6000.0 * MmToFeet) ? (2200.0 * MmToFeet) : (800.0 * MmToFeet);
                     BoundingBoxXYZ? bestStairBb = null;
-                    double bestDistToCenter = double.MaxValue;
+                    double bestStairScore = double.MinValue;
+
                     foreach (Element st in stairs)
                     {
                         BoundingBoxXYZ? bb = st.get_BoundingBox(null);
                         if (bb == null) continue;
+
+                        double stHeight = bb.Max.Z - bb.Min.Z;
+                        if (stHeight < minStairHeight) continue;
+
                         XYZ stCenter = (bb.Min + bb.Max) * 0.5;
-                        if (stCenter.X < bBox.Min.X || stCenter.X > bBox.Max.X ||
-                            stCenter.Y < bBox.Min.Y || stCenter.Y > bBox.Max.Y)
+                        double stN = new XYZ(stCenter.X, stCenter.Y, 0.0).DotProduct(normal);
+
+                        // Лестница ОБЯЗАНА лежать строго внутри основного объёма/башни (не наружное крыльцо на стилобате!)
+                        if (stN < coreMinN || stN > coreMaxN) continue;
+
+                        if (stCenter.X < primaryBox.Min.X || stCenter.X > primaryBox.Max.X ||
+                            stCenter.Y < primaryBox.Min.Y || stCenter.Y > primaryBox.Max.Y)
                         {
                             continue;
                         }
-                        double d = Math.Sqrt(Math.Pow(stCenter.X - cx, 2) + Math.Pow(stCenter.Y - cy, 2));
-                        if (d < bestDistToCenter)
+
+                        // Приоритет: самая высокая многоэтажная лестничная клетка + близость к центру башни
+                        double distToCenter = Math.Sqrt(Math.Pow(stCenter.X - cx, 2) + Math.Pow(stCenter.Y - cy, 2));
+                        double score = (stHeight * 3.0) - (distToCenter * 0.25);
+                        if (score > bestStairScore)
                         {
-                            bestDistToCenter = d;
+                            bestStairScore = score;
                             bestStairBb = bb;
                         }
                     }
@@ -282,7 +405,6 @@ namespace RevitViewPlacer
                     if (bestStairBb != null)
                     {
                         XYZ stMid = (bestStairBb.Min + bestStairBb.Max) * 0.5;
-                        // Проецируем центр здания на плоскость, проходящую через середину лестницы
                         double shiftN = (stMid - fallbackCenter).DotProduct(normal);
                         XYZ stairCut = fallbackCenter + (shiftN * normal);
                         return new XYZ(stairCut.X, stairCut.Y, bBox.Min.Z);
@@ -291,11 +413,53 @@ namespace RevitViewPlacer
                 catch { }
             }
 
-            // 2. Сканируем 19 сечений поперек normal в центральной зоне [20%..80%] и считаем пересечения
-            //    со стенами/перекрытиями, а также даём бонус за пересечение зала / террасы (ГОСТ 21.501)
+            // 2. Сканируем 31 сечение строго внутри ядра/башни [coreMinN..coreMaxN] с приоритетом на:
+            //    - максимальное число реально рассечённых этажных перекрытий (по уникальным отметкам Z!),
+            //    - пересечение внутренних капитальных стен,
+            //    - жёсткий штраф за близость к параллельным витражам/фасадам (WallKind.Curtain)!
             try
             {
-                List<BoundingBoxXYZ> hallOrTerraceBoxes = [];
+                List<(double NMin, double NMax, double ZMid)> floorSlabs = [];
+                List<(double NMin, double NMax, double ZSpan)> solidWalls = [];
+                List<(double NMin, double NMax, double USpan)> curtainFacades = [];
+
+                foreach (Element el in new FilteredElementCollector(doc)
+                    .WhereElementIsNotElementType()
+                    .WherePasses(new LogicalOrFilter(new List<ElementFilter>
+                    {
+                        new ElementCategoryFilter(BuiltInCategory.OST_Floors),
+                        new ElementCategoryFilter(BuiltInCategory.OST_Walls),
+                        new ElementCategoryFilter(BuiltInCategory.OST_Roofs)
+                    }))
+                    .Where(e => !SheetLayoutEngine.IsSitePlanElement(doc, e)))
+                {
+                    BoundingBoxXYZ? bb = el.get_BoundingBox(null);
+                    if (bb == null) continue;
+
+                    (double eMin, double eMax) = ProjectBoxRange(bb, normal);
+                    double zSpan = Math.Max(0.0, bb.Max.Z - bb.Min.Z);
+
+                    if (el is Wall wall && wall.WallType?.Kind == WallKind.Curtain)
+                    {
+                        (double uMinW, double uMaxW) = ProjectBoxRange(bb, u);
+                        curtainFacades.Add((eMin, eMax, uMaxW - uMinW));
+                    }
+                    else if (el is Floor || el is RoofBase)
+                    {
+                        floorSlabs.Add((eMin, eMax, bb.Max.Z));
+                    }
+                    else
+                    {
+                        solidWalls.Add((eMin, eMax, zSpan));
+                    }
+                }
+
+                if (floorSlabs.Count == 0 && solidWalls.Count == 0)
+                {
+                    return fallbackCenter;
+                }
+
+                List<(double NMin, double NMax)> hallOrTerraceBoxes = [];
                 try
                 {
                     foreach (Autodesk.Revit.DB.Architecture.Room rm in new FilteredElementCollector(doc)
@@ -313,86 +477,86 @@ namespace RevitViewPlacer
                             rName.Contains("terrace", StringComparison.OrdinalIgnoreCase))
                         {
                             BoundingBoxXYZ? rb = rm.get_BoundingBox(null);
-                            if (rb != null) hallOrTerraceBoxes.Add(rb);
+                            if (rb != null) hallOrTerraceBoxes.Add(ProjectBoxRange(rb, normal));
                         }
                     }
                 }
                 catch { }
 
-                List<BoundingBoxXYZ> buildingElemBoxes = [];
-                foreach (Element el in new FilteredElementCollector(doc)
-                    .WhereElementIsNotElementType()
-                    .WherePasses(new LogicalOrFilter(new List<ElementFilter>
-                    {
-                        new ElementCategoryFilter(BuiltInCategory.OST_Walls),
-                        new ElementCategoryFilter(BuiltInCategory.OST_Floors),
-                        new ElementCategoryFilter(BuiltInCategory.OST_Roofs)
-                    }))
-                    .Where(e => !SheetLayoutEngine.IsSitePlanElement(doc, e)))
-                {
-                    BoundingBoxXYZ? bb = el.get_BoundingBox(null);
-                    if (bb != null) buildingElemBoxes.Add(bb);
-                }
+                double bestN = coreCenterN;
+                double bestScore = double.MinValue;
+                double slabInnerPad = 500.0 * MmToFeet;
+                double facadeAvoidTol = 1200.0 * MmToFeet;
+                double zLevelBucketFt = 1500.0 * MmToFeet;
 
-                if (buildingElemBoxes.Count == 0)
-                {
-                    return fallbackCenter;
-                }
-
-                XYZ[] bCorners =
-                [
-                    new XYZ(bBox.Min.X, bBox.Min.Y, 0), new XYZ(bBox.Max.X, bBox.Min.Y, 0),
-                    new XYZ(bBox.Max.X, bBox.Max.Y, 0), new XYZ(bBox.Min.X, bBox.Max.Y, 0)
-                ];
-                double nMin = bCorners.Min(c => c.DotProduct(normal));
-                double nMax = bCorners.Max(c => c.DotProduct(normal));
-                double nSpan = nMax - nMin;
-                if (nSpan < 1.0) return fallbackCenter;
-
-                double nCenter = (nMin + nMax) * 0.5;
-                double bestN = nCenter;
-                double bestScore = -1.0;
-
-                const int steps = 19;
+                const int steps = 31;
                 for (int i = 0; i < steps; i++)
                 {
-                    double frac = 0.20 + (0.60 * i / (steps - 1));
-                    double nCand = nMin + (nSpan * frac);
+                    double frac = (double)i / (steps - 1);
+                    double nCand = coreMinN + ((coreMaxN - coreMinN) * frac);
 
-                    int hits = 0;
-                    foreach (BoundingBoxXYZ eb in buildingElemBoxes)
+                    double score = 0.0;
+
+                    // А) Перекрытия/кровли, которые сечение СТРОГО рассекает внутри (не по наружному краю!)
+                    HashSet<int> crossedLevels = [];
+                    foreach (var fl in floorSlabs)
                     {
-                        double eMin = Math.Min(
-                            Math.Min(new XYZ(eb.Min.X, eb.Min.Y, 0).DotProduct(normal), new XYZ(eb.Max.X, eb.Min.Y, 0).DotProduct(normal)),
-                            Math.Min(new XYZ(eb.Min.X, eb.Max.Y, 0).DotProduct(normal), new XYZ(eb.Max.X, eb.Max.Y, 0).DotProduct(normal)));
-                        double eMax = Math.Max(
-                            Math.Max(new XYZ(eb.Min.X, eb.Min.Y, 0).DotProduct(normal), new XYZ(eb.Max.X, eb.Min.Y, 0).DotProduct(normal)),
-                            Math.Max(new XYZ(eb.Min.X, eb.Max.Y, 0).DotProduct(normal), new XYZ(eb.Max.X, eb.Max.Y, 0).DotProduct(normal)));
-
-                        if (nCand >= eMin && nCand <= eMax)
+                        double pad = Math.Min(slabInnerPad, (fl.NMax - fl.NMin) * 0.25);
+                        if (nCand >= fl.NMin + pad && nCand <= fl.NMax - pad)
                         {
-                            hits++;
+                            score += 1.5;
+                            crossedLevels.Add((int)Math.Round(fl.ZMid / zLevelBucketFt));
+                        }
+                    }
+                    // Каждый уникальный рассечённый этаж даёт решающий вес (для 15-этажной башни = +90!)
+                    score += crossedLevels.Count * 6.0;
+
+                    // Б) Капитальные стены (перпендикулярные разрезу дают +, скольжение вдоль стены даёт штраф)
+                    foreach (var w in solidWalls)
+                    {
+                        if (nCand >= w.NMin && nCand <= w.NMax)
+                        {
+                            double wDepth = w.NMax - w.NMin;
+                            double zMeters = w.ZSpan / (1000.0 * MmToFeet);
+                            if (wDepth >= 400.0 * MmToFeet)
+                            {
+                                score += 1.0 + Math.Min(10.0, zMeters * 0.45);
+                            }
+                            else
+                            {
+                                // Не режем прямо по оси продольной стены
+                                score -= 1.5;
+                            }
                         }
                     }
 
-                    // Бонус за пересечение зала или террасы (особенно важно для 2-этажных зданий с террасой)
-                    foreach (BoundingBoxXYZ hb in hallOrTerraceBoxes)
+                    // В) Штраф за близость к параллельному наружному витражу (чтобы разрез НИКОГДА не стал фасадом!)
+                    foreach (var cw in curtainFacades)
                     {
-                        double hMin = Math.Min(
-                            Math.Min(new XYZ(hb.Min.X, hb.Min.Y, 0).DotProduct(normal), new XYZ(hb.Max.X, hb.Min.Y, 0).DotProduct(normal)),
-                            Math.Min(new XYZ(hb.Min.X, hb.Max.Y, 0).DotProduct(normal), new XYZ(hb.Max.X, hb.Max.Y, 0).DotProduct(normal)));
-                        double hMax = Math.Max(
-                            Math.Max(new XYZ(hb.Min.X, hb.Min.Y, 0).DotProduct(normal), new XYZ(hb.Max.X, hb.Min.Y, 0).DotProduct(normal)),
-                            Math.Max(new XYZ(hb.Min.X, hb.Max.Y, 0).DotProduct(normal), new XYZ(hb.Max.X, hb.Max.Y, 0).DotProduct(normal)));
-                        if (nCand >= hMin && nCand <= hMax) hits += 5;
+                        double cwDepth = cw.NMax - cw.NMin;
+                        if (cwDepth < (800.0 * MmToFeet) && cw.USpan > (3000.0 * MmToFeet))
+                        {
+                            double cwMid = (cw.NMin + cw.NMax) * 0.5;
+                            if (Math.Abs(nCand - cwMid) < facadeAvoidTol)
+                            {
+                                score -= 25.0;
+                            }
+                        }
                     }
 
-                    // Лёгкий приоритет сечениям ближе к центру здания при равном числе пересечений
-                    double centerBias = 1.0 - (Math.Abs(frac - 0.5) * 0.25);
-                    double score = hits * centerBias;
-                    if (score > bestScore)
+                    // Г) Небольшой бонус за зал/холл/террасу (не перевешивает этажность башни!)
+                    foreach (var hb in hallOrTerraceBoxes)
                     {
-                        bestScore = score;
+                        if (nCand >= hb.NMin && nCand <= hb.NMax) score += 2.0;
+                    }
+
+                    // Лёгкий приоритет сечениям ближе к центру ядра при равном балле
+                    double centerFactor = 1.0 - (Math.Abs(frac - 0.5) * 0.22);
+                    double finalScore = score >= 0 ? (score * centerFactor) : score;
+
+                    if (finalScore > bestScore)
+                    {
+                        bestScore = finalScore;
                         bestN = nCand;
                     }
                 }
@@ -418,17 +582,16 @@ namespace RevitViewPlacer
                 new XYZ(bBox.Max.X, bBox.Max.Y, 0), new XYZ(bBox.Min.X, bBox.Max.Y, 0)
             ];
 
-            // Берём максимальное расстояние от секущей плоскости до дальней границы здания (+ 2 м запаса)
+            // Берём максимальное расстояние от секущей плоскости до дальней границы здания (+ 3 м запаса, до 180 м для крупных зданий!)
             double maxDist = corners.Max(c => Math.Abs((c - cutPt).DotProduct(w)));
-            return Math.Max(6000.0 * MmToFeet, Math.Min(maxDist + (2000.0 * MmToFeet), 35000.0 * MmToFeet));
+            return Math.Max(8000.0 * MmToFeet, Math.Min(maxDist + (3000.0 * MmToFeet), 180000.0 * MmToFeet));
         }
 
         /// <summary>
         /// Создаёт ViewSection строго через заданную точку cutPoint внутри здания:
-        /// - в Revit у созданного ViewSection секущая плоскость лежит на local Z = CropBox.Max.Z (= 0.0),
-        ///   а глубина взгляда уходит в отрицательные Z (CropBox.Min.Z = -clipDepth);
         /// - после создания проверяет фактическую точку секущей плоскости (cb.Transform.OfPoint(0, 0, cb.Max.Z))
-        ///   и направление осей слева направо (RightDirection по ГОСТ: +X для продольного, +Y для поперечного).
+        ///   и направление осей слева направо (RightDirection по ГОСТ: +X для продольного, +Y для поперечного);
+        /// - никогда не сбрасывает Max.Z на 0.0 вслепую, если Transform.Origin смещён от cutPoint!
         /// </summary>
         private static ViewSection CreateSectionViewThroughPoint(
             Document doc,
@@ -440,7 +603,7 @@ namespace RevitViewPlacer
             double heightAboveFt,
             double farClipDepthFt)
         {
-            double clipDepth = Math.Max(3000.0 * MmToFeet, farClipDepthFt);
+            double clipDepth = Math.Max(4000.0 * MmToFeet, farClipDepthFt);
             XYZ desiredRight = alongDir.Normalize();
 
             ViewSection BuildAtOrigin(XYZ originPt, XYZ basisXDir)
@@ -455,7 +618,6 @@ namespace RevitViewPlacer
                 t.BasisY = v;
                 t.BasisZ = w;
 
-                // В Revit: Min.Z = -clipDepth (дальняя граница вглубь здания), Max.Z = 0.0 (секущая плоскость строго в originPt!)
                 BoundingBoxXYZ sectionBox = new BoundingBoxXYZ
                 {
                     Transform = t,
@@ -496,15 +658,16 @@ namespace RevitViewPlacer
                     doc.Regenerate();
                 }
 
-                // Принудительно закрепляем CropBox.Max.Z = 0.0 (секущая плоскость) и Min.Z = -clipDepth (глубина)
+                // Корректируем Z-границы CropBox строго относительно локальной проекции cutPoint (не телепортируем плоскость!)
                 BoundingBoxXYZ finalCb = sec.CropBox;
-                if (Math.Abs(finalCb.Max.Z) > 0.01 || finalCb.Min.Z >= -0.1)
+                double localCutZ = finalCb.Transform.Inverse.OfPoint(cutPoint).Z;
+                if (Math.Abs(finalCb.Max.Z - localCutZ) > (150.0 * MmToFeet) || (finalCb.Max.Z - finalCb.Min.Z) < (1000.0 * MmToFeet))
                 {
                     sec.CropBox = new BoundingBoxXYZ
                     {
                         Transform = finalCb.Transform,
-                        Min = new XYZ(finalCb.Min.X, finalCb.Min.Y, -clipDepth),
-                        Max = new XYZ(finalCb.Max.X, finalCb.Max.Y, 0.0)
+                        Min = new XYZ(finalCb.Min.X, finalCb.Min.Y, localCutZ - clipDepth),
+                        Max = new XYZ(finalCb.Max.X, finalCb.Max.Y, localCutZ)
                     };
                 }
 

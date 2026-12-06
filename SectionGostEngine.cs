@@ -230,7 +230,9 @@ namespace RevitViewPlacer
                     List<SectionSheetBuilder.ConstructionCallout> modelCallouts =
                         SectionSheetBuilder.ExtractModelConstructionCallouts(doc);
 
-                    // 2. Обрабатываем каждый разрез в отдельной транзакции (ошибка на одном разрезе не роняет остальные!)
+                    // 2. Обрабатываем каждый разрез через изолированные микро-транзакции внутри единой TransactionGroup:
+                    //    если один шаг (например, размер или марка на сложном 15-этажном здании) даст внутреннюю ошибку Revit,
+                    //    откатывается ТОЛЬКО этот шаг без всплывающих окон и без потери всего разреза!
                     foreach (ViewSection sec in sectionsToProcess)
                     {
                         SectionItemReport rep = new SectionItemReport
@@ -240,43 +242,40 @@ namespace RevitViewPlacer
                         };
                         batch.Reports.Add(rep);
 
-                        using (Transaction txSec = new Transaction(doc, $"Оформление разреза «{sec.Name}»"))
+                        try
                         {
-                            SheetLayoutEngine.ConfigureSilentTransaction(txSec);
-                            txSec.Start();
+                            bool ok = ProcessSingleSection(
+                                doc,
+                                sec,
+                                buildingBox,
+                                settings,
+                                sectionTemplate,
+                                titleTextType,
+                                bodyTextType,
+                                structMarkTextType,
+                                gostDimType,
+                                spotElevType,
+                                roomTagSymbol,
+                                modelCallouts,
+                                structMarks,
+                                rep,
+                                useExistingTransaction: false);
 
-                            try
+                            rep.Succeeded = ok;
+                            if (ok)
                             {
-                                ProcessSingleSection(
-                                    doc,
-                                    sec,
-                                    buildingBox,
-                                    settings,
-                                    sectionTemplate,
-                                    titleTextType,
-                                    bodyTextType,
-                                    structMarkTextType,
-                                    gostDimType,
-                                    spotElevType,
-                                    roomTagSymbol,
-                                    modelCallouts,
-                                    structMarks,
-                                    rep);
-
-                                txSec.Commit();
-                                rep.Succeeded = true;
                                 batch.SectionsProcessed++;
                             }
-                            catch (Exception ex)
+                            else
                             {
-                                if (txSec.HasStarted() && !txSec.HasEnded())
-                                {
-                                    try { txSec.RollBack(); } catch { }
-                                }
-                                rep.Succeeded = false;
-                                rep.ErrorMessage = ex.Message;
                                 batch.ProblemSectionIds.Add(sec.Id);
                             }
+                        }
+                        catch (Exception ex)
+                        {
+                            rep.Succeeded = false;
+                            rep.ErrorMessage = ex.Message;
+                            batch.ProblemSectionIds.Add(sec.Id);
                         }
                     }
 
@@ -352,11 +351,14 @@ namespace RevitViewPlacer
             List<SectionSheetBuilder.ConstructionCallout> modelCallouts =
                 SectionSheetBuilder.ExtractModelConstructionCallouts(doc);
 
+            // Сохраняем масштаб, если он уже подобран под лист (например, 1:200 / 1:250 для крупного здания)
+            int effectiveScale = sec.Scale > 0 ? sec.Scale : cfg.Scale;
+
             // В режиме пакетной раскладки листов центрированием управляет PlaceViewsCommand,
             // поэтому отключаем повторный сдвиг листа внутри этого вызова
             SectionGostSettings localCfg = new SectionGostSettings
             {
-                Scale = cfg.Scale,
+                Scale = effectiveScale,
                 DetailMode = cfg.DetailMode,
                 ViewTemplateName = cfg.ViewTemplateName,
                 ApplyViewTemplate = cfg.ApplyViewTemplate,
@@ -386,12 +388,13 @@ namespace RevitViewPlacer
                 CenterOnSheetWithoutChangingScale = false
             };
 
-            ProcessSingleSection(
+            bool ok = ProcessSingleSection(
                 doc, sec, bBox, localCfg, template,
                 titleTextType, bodyTextType, structMarkTextType, gostDimType, spotElevType,
-                roomTagSymbol, modelCallouts, structMarks, rep);
+                roomTagSymbol, modelCallouts, structMarks, rep,
+                useExistingTransaction: true);
 
-            rep.Succeeded = true;
+            rep.Succeeded = ok;
             return rep;
         }
 
@@ -399,7 +402,122 @@ namespace RevitViewPlacer
 
         #region Обработка одного разреза (А–Е)
 
-        private static void ProcessSingleSection(
+        private static bool RunIsolatedStep(
+            Document doc,
+            string txName,
+            Action action,
+            SectionItemReport rep,
+            string stepLabel,
+            bool useExistingTransaction)
+        {
+            if (useExistingTransaction)
+            {
+                using (SubTransaction st = new SubTransaction(doc))
+                {
+                    try
+                    {
+                        st.Start();
+                        action();
+                        st.Commit();
+                        return true;
+                    }
+                    catch (Exception ex)
+                    {
+                        if (st.HasStarted() && !st.HasEnded())
+                        {
+                            try { st.RollBack(); } catch { }
+                        }
+                        rep.Notes.Add($"Шаг «{stepLabel}» пропущен: {ex.Message}");
+                        return false;
+                    }
+                }
+            }
+
+            List<string> revitErrors = [];
+            using (Transaction tx = new Transaction(doc, txName))
+            {
+                SheetLayoutEngine.ConfigureSilentTransaction(tx, rollbackOnUnresolvableError: true, capturedErrors: revitErrors);
+                try
+                {
+                    tx.Start();
+                    action();
+                    TransactionStatus status = tx.Commit();
+                    if (status == TransactionStatus.Committed)
+                    {
+                        return true;
+                    }
+
+                    string reason = revitErrors.Count > 0
+                        ? string.Join("; ", revitErrors.Distinct().Take(2))
+                        : $"статус транзакции: {status}";
+                    rep.Notes.Add($"Шаг «{stepLabel}» откачен Revit без потери остальных элементов: {reason}");
+                    return false;
+                }
+                catch (Exception ex)
+                {
+                    if (tx.HasStarted() && !tx.HasEnded())
+                    {
+                        try { tx.RollBack(); } catch { }
+                    }
+                    rep.Notes.Add($"Шаг «{stepLabel}» пропущен: {ex.Message}");
+                    return false;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Вычисляет безопасные Z-границы CropBox разреза, НИКОГДА не сдвигая существующую валидную
+        /// секущую плоскость пользователя (curCb.Max.Z) наружу в фасад!
+        /// Исправляет maxZ -> 0.0 только если у разреза сломан старый баг +500 м (плоскость вне здания, а Origin внутри).
+        /// </summary>
+        private static (double MinZ, double MaxZ) ComputeSafeSectionCropZ(
+            BoundingBoxXYZ curCb,
+            ViewSection sec,
+            BoundingBoxXYZ buildingBox,
+            double fallbackFarOff)
+        {
+            double maxZ = curCb.Max.Z;
+
+            // Проверяем, не сломан ли разрез старым багом (+500 м вылет наружу из-за фасадного CropBox)
+            if (curCb.Max.Z > MmToFeet(50000.0))
+            {
+                try
+                {
+                    XYZ viewDir = sec.ViewDirection.Normalize();
+                    XYZ[] corners =
+                    [
+                        new XYZ(buildingBox.Min.X, buildingBox.Min.Y, 0),
+                        new XYZ(buildingBox.Max.X, buildingBox.Min.Y, 0),
+                        new XYZ(buildingBox.Max.X, buildingBox.Max.Y, 0),
+                        new XYZ(buildingBox.Min.X, buildingBox.Max.Y, 0)
+                    ];
+
+                    bool IntersectsBuilding(XYZ pt)
+                    {
+                        double minP = corners.Min(c => (c - pt).DotProduct(viewDir));
+                        double maxP = corners.Max(c => (c - pt).DotProduct(viewDir));
+                        return minP <= MmToFeet(1000.0) && maxP >= -MmToFeet(1000.0);
+                    }
+
+                    XYZ curCutPt = curCb.Transform.OfPoint(new XYZ(0.0, 0.0, curCb.Max.Z));
+                    XYZ originPt = curCb.Transform.Origin;
+                    if (!IntersectsBuilding(curCutPt) && IntersectsBuilding(originPt))
+                    {
+                        maxZ = 0.0;
+                    }
+                }
+                catch { }
+            }
+
+            double minDepth = MmToFeet(1500.0);
+            double minZ = (curCb.Min.Z < maxZ - MmToFeet(500.0))
+                ? Math.Min(curCb.Min.Z, maxZ - minDepth)
+                : (maxZ - Math.Max(minDepth, fallbackFarOff));
+
+            return (minZ, maxZ);
+        }
+
+        private static bool ProcessSingleSection(
             Document doc,
             ViewSection sec,
             BoundingBoxXYZ buildingBox,
@@ -413,217 +531,323 @@ namespace RevitViewPlacer
             FamilySymbol? roomTagSymbol,
             List<SectionSheetBuilder.ConstructionCallout> modelCallouts,
             Dictionary<long, StructuralMarkInfo> structMarks,
-            SectionItemReport rep)
+            SectionItemReport rep,
+            bool useExistingTransaction)
         {
-            // Удаляем старые 2D-аннотации (как от ViewGostStyler, так и прошлые от SectionGostEngine),
-            // но сохраняем существующие нативные размеры для проверки дубликатов
-            ViewGostStyler.CleanPreviousGostAnnotations(doc, sec);
-            CleanPreviousSectionGostGraphics(doc, sec);
+            XYZ origin = XYZ.Zero;
+            XYZ rightDir = XYZ.BasisX;
+            XYZ upDir = XYZ.BasisZ;
+            XYZ viewDir = XYZ.BasisY;
+            double uMin = 0.0, uMax = 0.0, zModelMin = 0.0, zModelMax = 0.0, groundZ = 0.0;
+            double? foundationBottomZ = null, foundationTopZ = null;
+            double scaleFt = MmToFeet(Math.Max(1, settings.Scale));
+            GraphicsStyle? wideStyle = null;
+            GraphicsStyle? thinStyle = null;
+            List<(Grid Grid, double U)> visibleGrids = [];
+            List<Level> visibleLevels = [];
 
-            // А. Применяем шаблон вида или настраиваем параметры вида напрямую
-            if (settings.ApplyViewTemplate && sectionTemplate != null)
+            // ШАГ 1: Очистка прошлых аннотаций, графика/шаблон, безопасная подрезка CropBox (НЕ сдвигая секущую плоскость!)
+            bool coreOk = RunIsolatedStep(doc, $"Графика и подрезка разреза «{sec.Name}»", () =>
             {
-                try
+                ViewGostStyler.CleanPreviousGostAnnotations(doc, sec);
+                CleanPreviousSectionGostGraphics(doc, sec);
+
+                // А. Применяем шаблон вида или настраиваем параметры вида напрямую
+                if (settings.ApplyViewTemplate && sectionTemplate != null)
                 {
-                    if (sec.ViewTemplateId != sectionTemplate.Id)
-                        sec.ViewTemplateId = sectionTemplate.Id;
+                    try
+                    {
+                        if (sec.ViewTemplateId != sectionTemplate.Id)
+                            sec.ViewTemplateId = sectionTemplate.Id;
+                    }
+                    catch
+                    {
+                        ApplyDirectViewGraphics(doc, sec, settings);
+                    }
                 }
-                catch
+                else
                 {
+                    if (sec.ViewTemplateId != ElementId.InvalidElementId)
+                    {
+                        try { sec.ViewTemplateId = ElementId.InvalidElementId; } catch { }
+                    }
                     ApplyDirectViewGraphics(doc, sec, settings);
                 }
-            }
-            else
-            {
-                if (sec.ViewTemplateId != ElementId.InvalidElementId)
+
+                // Выставляем масштаб (VIEW_SCALE не блокируется шаблоном, чтобы крупные здания могли использовать 1:200/1:250)
+                if (settings.Scale > 0)
                 {
-                    try { sec.ViewTemplateId = ElementId.InvalidElementId; } catch { }
+                    try { sec.Scale = settings.Scale; } catch { }
                 }
-                ApplyDirectViewGraphics(doc, sec, settings);
-            }
 
-            // Глубина отсечения: никогда не трогаем нормальную глубину, но чиним сплющенную и включаем FarClip
-            try
-            {
-                Parameter? farAct = sec.get_Parameter(BuiltInParameter.VIEWER_BOUND_ACTIVE_FAR);
-                if (farAct is { IsReadOnly: false } && farAct.AsInteger() == 0) farAct.Set(1);
+                // Глубина отсечения: никогда не уменьшаем глубину крупного здания, чиним только сплющенную < 1.5 м
+                double buildingDiagFt = Math.Sqrt(
+                    Math.Pow(buildingBox.Max.X - buildingBox.Min.X, 2) +
+                    Math.Pow(buildingBox.Max.Y - buildingBox.Min.Y, 2));
+                double defaultFarFt = Math.Max(MmToFeet(15000.0), Math.Min(buildingDiagFt + MmToFeet(3000.0), MmToFeet(180000.0)));
 
-                Parameter? farOff = sec.get_Parameter(BuiltInParameter.VIEWER_BOUND_OFFSET_FAR);
-                if (farOff is { IsReadOnly: false } && farOff.AsDouble() < MmToFeet(1500.0))
-                {
-                    farOff.Set(MmToFeet(15000.0));
-                }
-            }
-            catch { }
-
-            // Устанавливаем порог скрытия разреза на планах, чтобы линия разреза всегда была видна на АР-05 и др.
-            if (settings.EnsureVisibleOnFloorPlans)
-            {
-                TrySetCoarserScaleThreshold(sec, settings.HideSectionAtScaleCoarserThan);
-            }
-
-            // Синхронизируем номер разреза (1–1 / 2–2) для совпадения с маркой на плане и заголовком листа
-            SynchronizeSectionNumberMetadata(sec);
-
-            doc.Regenerate();
-
-            // Вычисляем проекцию габаритов модели (включая фундамент!) в локальных координатах разреза (u, v)
-            BoundingBoxXYZ curCb = sec.CropBox ?? throw new InvalidOperationException("У разреза отсутствует CropBox.");
-            Transform viewT = curCb.Transform;
-            XYZ origin = viewT.Origin;
-            XYZ rightDir = sec.RightDirection.Normalize();
-            XYZ upDir = sec.UpDirection.Normalize();
-            XYZ viewDir = sec.ViewDirection.Normalize();
-
-            (double uMin, double uMax, double zModelMin, double zModelMax, double? foundationBottomZ, double? foundationTopZ, double groundZ) =
-                ComputeSectionModelBounds(doc, buildingBox, origin, rightDir);
-
-            int scale = Math.Max(1, sec.Scale);
-            double scaleFt = MmToFeet(scale); // 1 мм на листе в футах модели
-
-            // Обрезка CropBox строго с отступами из настроек (по умолчанию 3000 мм по бокам, 2000 мм сверху/снизу),
-            // сохраняя секущую плоскость на local Z = 0.0 (НИКОГДА не превращаем разрез в фасад!)
-            double sidePadFt = Math.Max(MmToFeet(settings.CropSideMarginMm), 38.0 * scaleFt);
-            double vertPadFt = Math.Max(MmToFeet(settings.CropVerticalMarginMm), 36.0 * scaleFt);
-            double vMinModel = Math.Min(zModelMin, foundationBottomZ ?? groundZ) - origin.Z;
-            double vMaxModel = zModelMax - origin.Z;
-
-            double farOffCur = sec.get_Parameter(BuiltInParameter.VIEWER_BOUND_OFFSET_FAR)?.AsDouble() ?? MmToFeet(15000.0);
-            if (farOffCur < MmToFeet(1500.0)) farOffCur = MmToFeet(15000.0);
-            double maxZ = Math.Abs(curCb.Max.Z) > 0.01 ? 0.0 : curCb.Max.Z;
-            double minZ = curCb.Min.Z < -0.5 ? Math.Min(curCb.Min.Z, maxZ - MmToFeet(1500.0)) : (maxZ - farOffCur);
-
-            // Учитываем правую вертикальную цепочку размеров (+28 мм) и флажки многослойных конструкций
-            double rightTotalPad = Math.Max(sidePadFt, 48.0 * scaleFt);
-            double leftTotalPad = Math.Max(sidePadFt, 56.0 * scaleFt);
-            double topTotalPad = Math.Max(vertPadFt, 58.0 * scaleFt);
-            double botTotalPad = Math.Max(vertPadFt, 42.0 * scaleFt);
-
-            sec.CropBox = new BoundingBoxXYZ
-            {
-                Transform = viewT,
-                Min = new XYZ(uMin - leftTotalPad, vMinModel - botTotalPad, minZ),
-                Max = new XYZ(uMax + rightTotalPad, vMaxModel + topTotalPad, maxZ)
-            };
-            sec.CropBoxActive = true;
-            sec.CropBoxVisible = false;
-            try
-            {
-                Parameter? annoCrop = sec.get_Parameter(BuiltInParameter.VIEWER_ANNOTATION_CROP_ACTIVE);
-                if (annoCrop is { IsReadOnly: false }) annoCrop.Set(1);
-            }
-            catch { }
-
-            doc.Regenerate();
-
-            // Рисуем нормативную линию земли со штриховкой 45° по ГОСТ 21.501
-            GraphicsStyle? wideStyle = ViewGostStyler.GetOrCreateGostLineStyle(doc, ViewGostStyler.GostGroundSubcategoryName, 0, 0, 0, 4);
-            GraphicsStyle? thinStyle = ViewGostStyler.GetOrCreateGostLineStyle(doc, ViewGostStyler.GostLineSubcategoryName, 0, 0, 0, 1);
-            DrawGroundLineWithHatch(doc, sec, origin, rightDir, upDir, uMin, uMax, groundZ, scaleFt, wideStyle, thinStyle);
-
-            // Сбрасываем любые прошлые поэлементные переопределения, чтобы работали чистые заливки шаблона/вида:
-            // чёрный Solid Fill на ригелях, колоннах, стенах, полу и фундаменте; серый Solid Fill на кровле и потолке
-            ResetPreviousSectionElementOverrides(doc, sec);
-
-            // Б.1. Нативные оси (только пересекающие разрез и крайние; пузыри строго внизу ниже линии земли!)
-            List<(Grid Grid, double U)> visibleGrids = ConfigureNativeGridsInSection(
-                doc, sec, origin, rightDir, upDir, viewDir, uMin, uMax, groundZ, zModelMax, scaleFt);
-            rep.GridsAdjusted = visibleGrids.Count;
-
-            // Б.2. Скрываем линии уровней/этажей (OST_Levels) и ставим чистый столбик высотных отметок ГОСТ слева
-            List<Level> visibleLevels = HideLevelsAndCollectReferenceElevations(
-                doc, sec, zModelMin, zModelMax);
-            rep.LevelsAdjusted = visibleLevels.Count;
-
-            // Б.3. Столбик высотных отметок ГОСТ слева (земля, фундамент, чистые полы, перекрытия, ограждение, кровля/верх)
-            //      со ступенчатым разведением близких отметок — вместо горизонтальных линий уровней/этажей!
-            if (bodyTextType != null)
-            {
-                rep.SpotElevationsAdded = PlaceSectionSpotElevationColumn(
-                    doc, sec, spotElevType, origin, rightDir, upDir, uMin, uMax,
-                    groundZ, foundationBottomZ, foundationTopZ, zModelMax,
-                    visibleLevels, scaleFt, bodyTextType, thinStyle, settings);
-            }
-
-            // В.1. Вертикальная цепочка размеров СПРАВА (от низа фундамента/земли до верха парапета + уровни)
-            if (settings.AddVerticalDimensions && gostDimType != null)
-            {
-                (int addedV, int dupV) = PlaceVerticalSectionDimensions(
-                    doc, sec, gostDimType, origin, rightDir, upDir, uMax,
-                    visibleLevels, zModelMax, foundationBottomZ, groundZ, scaleFt);
-                rep.DimensionsAdded += addedV;
-                rep.DimensionsSkippedDuplicate += dupV;
-            }
-
-            // В.2. Горизонтальная цепочка размеров СНИЗУ (между осями + общий размер)
-            if (settings.AddHorizontalAxisDimensions && gostDimType != null && visibleGrids.Count >= 2)
-            {
-                (int addedH, int dupH) = PlaceHorizontalAxisDimensions(
-                    doc, sec, gostDimType, origin, rightDir, upDir, visibleGrids, groundZ, scaleFt);
-                rep.DimensionsAdded += addedH;
-                rep.DimensionsSkippedDuplicate += dupH;
-            }
-
-            // Г.1. Подписи помещений (нативный RoomTag через IndependentTag, либо текстовый fallback «ГОСТ тип А»)
-            if (settings.TagRooms)
-            {
-                (int tagsAdded, int notesAdded) = TagRoomsInSection(
-                    doc, sec, roomTagSymbol, bodyTextType, origin, rightDir, upDir, viewDir, uMin, uMax, scaleFt);
-                rep.RoomTagsAdded = tagsAdded;
-                rep.RoomNotesFallbackAdded = notesAdded;
-            }
-
-            // Г.2. Многослойные выноски конструкций (наружная стена, кровля, пол 1-го этажа — из реальных CompoundStructure!)
-            if (settings.AddMultilayerCallouts && bodyTextType != null)
-            {
-                rep.MultilayerCalloutsAdded = PlaceMultilayerConstructionCallouts(
-                    doc, sec, origin, rightDir, upDir, uMin, uMax, groundZ, zModelMax,
-                    modelCallouts, scaleFt, titleTextType ?? bodyTextType, bodyTextType, thinStyle,
-                    out double calloutMaxU, out double calloutMaxV, out double calloutMinV);
-
-                // Автоматически расширяем CropBox по X и Y (НЕ трогая секущую плоскость maxZ!),
-                // чтобы выноски пола 1-го этажа, наружной стены и кровли НИКОГДА не обрезались рамкой вида!
                 try
                 {
-                    BoundingBoxXYZ? cbNow = sec.CropBox;
-                    if (cbNow != null)
+                    Parameter? farAct = sec.get_Parameter(BuiltInParameter.VIEWER_BOUND_ACTIVE_FAR);
+                    if (farAct is { IsReadOnly: false } && farAct.AsInteger() == 0) farAct.Set(1);
+
+                    Parameter? farOff = sec.get_Parameter(BuiltInParameter.VIEWER_BOUND_OFFSET_FAR);
+                    if (farOff is { IsReadOnly: false } && farOff.AsDouble() < MmToFeet(1500.0))
                     {
-                        double marginFt = 6.0 * scaleFt;
-                        double newMaxX = Math.Max(cbNow.Max.X, calloutMaxU + marginFt);
-                        double newMaxY = Math.Max(cbNow.Max.Y, calloutMaxV + marginFt);
-                        double newMinY = Math.Min(cbNow.Min.Y, calloutMinV - marginFt);
-                        if (newMaxX > cbNow.Max.X + 1e-4 || newMaxY > cbNow.Max.Y + 1e-4 || newMinY < cbNow.Min.Y - 1e-4)
-                        {
-                            sec.CropBox = new BoundingBoxXYZ
-                            {
-                                Transform = cbNow.Transform,
-                                Min = new XYZ(cbNow.Min.X, newMinY, cbNow.Min.Z),
-                                Max = new XYZ(newMaxX, newMaxY, cbNow.Max.Z)
-                            };
-                        }
+                        farOff.Set(defaultFarFt);
                     }
                 }
                 catch { }
+
+                // Устанавливаем порог скрытия разреза на планах, чтобы линия разреза всегда была видна на АР-05 и др.
+                if (settings.EnsureVisibleOnFloorPlans)
+                {
+                    TrySetCoarserScaleThreshold(sec, settings.HideSectionAtScaleCoarserThan);
+                }
+
+                // Синхронизируем номер разреза (1–1 / 2–2) для совпадения с маркой на плане и заголовком листа
+                SynchronizeSectionNumberMetadata(doc, sec);
+
+                doc.Regenerate();
+
+                // Снимаем блокирующую Область видимости (Scope Box) и/или непрямоугольную подрезку,
+                // из-за которых на крупных зданиях падает sec.CropBox = ...
+                try
+                {
+                    Parameter? scopeBoxParam = sec.get_Parameter(BuiltInParameter.VIEWER_VOLUME_OF_INTEREST_CROP);
+                    if (scopeBoxParam is { IsReadOnly: false } && scopeBoxParam.AsElementId() != ElementId.InvalidElementId)
+                    {
+                        scopeBoxParam.Set(ElementId.InvalidElementId);
+                        doc.Regenerate();
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    ViewCropRegionShapeManager cropMgr = sec.GetCropRegionShapeManager();
+                    if (cropMgr != null && (cropMgr.Split || cropMgr.ShapeSet))
+                    {
+                        cropMgr.RemoveCropRegionShape();
+                        doc.Regenerate();
+                    }
+                }
+                catch { }
+
+                // Вычисляем проекцию габаритов модели (включая фундамент!) в локальных координатах разреза (u, v)
+                BoundingBoxXYZ curCb = sec.CropBox ?? throw new InvalidOperationException("У разреза отсутствует CropBox.");
+                Transform viewT = curCb.Transform;
+                origin = viewT.Origin;
+                rightDir = sec.RightDirection.Normalize();
+                upDir = sec.UpDirection.Normalize();
+                viewDir = sec.ViewDirection.Normalize();
+
+                (uMin, uMax, zModelMin, zModelMax, foundationBottomZ, foundationTopZ, groundZ) =
+                    ComputeSectionModelBounds(doc, buildingBox, origin, rightDir);
+
+                int scale = Math.Max(1, sec.Scale);
+                scaleFt = MmToFeet(scale); // 1 мм на листе в футах модели
+
+                // Обрезка CropBox строго с отступами из настроек, НЕ сдвигая валидную секущую плоскость пользователя!
+                double sidePadFt = Math.Max(MmToFeet(settings.CropSideMarginMm), 38.0 * scaleFt);
+                double vertPadFt = Math.Max(MmToFeet(settings.CropVerticalMarginMm), 36.0 * scaleFt);
+                double vMinModel = Math.Min(zModelMin, foundationBottomZ ?? groundZ) - origin.Z;
+                double vMaxModel = zModelMax - origin.Z;
+
+                double farOffCur = sec.get_Parameter(BuiltInParameter.VIEWER_BOUND_OFFSET_FAR)?.AsDouble() ?? defaultFarFt;
+                if (farOffCur < MmToFeet(1500.0)) farOffCur = defaultFarFt;
+
+                (double minZ, double maxZ) = ComputeSafeSectionCropZ(curCb, sec, buildingBox, farOffCur);
+
+                // Учитываем правую вертикальную цепочку размеров (+28 мм), левую колонку отметок (до 4 ярусов) и флажки
+                double rightTotalPad = Math.Max(sidePadFt, 48.0 * scaleFt);
+                double leftTotalPad = Math.Max(sidePadFt, 74.0 * scaleFt);
+                double topTotalPad = Math.Max(vertPadFt, 58.0 * scaleFt);
+                double botTotalPad = Math.Max(vertPadFt, 45.0 * scaleFt);
+
+                double newMinX = uMin - leftTotalPad;
+                double newMaxX = uMax + rightTotalPad;
+                double newMinY = vMinModel - botTotalPad;
+                double newMaxY = vMaxModel + topTotalPad;
+
+                if (newMaxX > newMinX + 0.5 && newMaxY > newMinY + 0.5 && maxZ > minZ + 0.5)
+                {
+                    try
+                    {
+                        sec.CropBox = new BoundingBoxXYZ
+                        {
+                            Transform = viewT,
+                            Min = new XYZ(newMinX, newMinY, minZ),
+                            Max = new XYZ(newMaxX, newMaxY, maxZ)
+                        };
+                        sec.CropBoxActive = true;
+                        sec.CropBoxVisible = false;
+                        Parameter? annoCrop = sec.get_Parameter(BuiltInParameter.VIEWER_ANNOTATION_CROP_ACTIVE);
+                        if (annoCrop is { IsReadOnly: false }) annoCrop.Set(1);
+                    }
+                    catch (Exception cropEx)
+                    {
+                        rep.Notes.Add($"Не удалось изменить CropBox (вид оставлен с текущей рамкой): {cropEx.Message}");
+                    }
+                }
+
+                doc.Regenerate();
+
+                // Сбрасываем любые прошлые поэлементные переопределения, чтобы работали чистые заливки шаблона/вида
+                ResetPreviousSectionElementOverrides(doc, sec);
+
+                // Рисуем нормативную линию земли со штриховкой 45° по ГОСТ 21.501
+                wideStyle = ViewGostStyler.GetOrCreateGostLineStyle(doc, ViewGostStyler.GostGroundSubcategoryName, 0, 0, 0, 4);
+                thinStyle = ViewGostStyler.GetOrCreateGostLineStyle(doc, ViewGostStyler.GostLineSubcategoryName, 0, 0, 0, 1);
+                DrawGroundLineWithHatch(doc, sec, origin, rightDir, upDir, uMin, uMax, groundZ, scaleFt, wideStyle, thinStyle);
+
+                // Б.2. Скрываем линии уровней/этажей (OST_Levels) и собираем релевантные уровни здания
+                visibleLevels = HideLevelsAndCollectReferenceElevations(doc, sec, zModelMin, zModelMax);
+                rep.LevelsAdjusted = visibleLevels.Count;
+            }, rep, "Графика, подрезка и линия земли", useExistingTransaction);
+
+            if (!coreOk)
+            {
+                rep.ErrorMessage = rep.Notes.LastOrDefault() ?? "Не удалось применить базовую графику разреза.";
+                return false;
             }
 
-            // Г.3. Маркировка колонн (К-1, К-2...) и ригелей (Р-1, Р-2...) по ГОСТ 21.501-2018 и ГОСТ Р 21.101-2020 (п. 5.5):
-            //      точка на теле элемента + тонкая наклонная выноска + горизонтальная полка + марка над полкой и сечение под полкой
+            // ШАГ 2: Нативные оси (пузыри строго внизу ниже линии земли)
+            RunIsolatedStep(doc, $"Оси разреза «{sec.Name}»", () =>
+            {
+                visibleGrids = ConfigureNativeGridsInSection(
+                    doc, sec, origin, rightDir, upDir, viewDir, uMin, uMax, groundZ, zModelMax, scaleFt);
+                rep.GridsAdjusted = visibleGrids.Count;
+            }, rep, "Настройка осей", useExistingTransaction);
+
+            // ШАГ 3: Столбик высотных отметок ГОСТ слева
+            if (bodyTextType != null)
+            {
+                RunIsolatedStep(doc, $"Высотные отметки разреза «{sec.Name}»", () =>
+                {
+                    rep.SpotElevationsAdded = PlaceSectionSpotElevationColumn(
+                        doc, sec, spotElevType, origin, rightDir, upDir, uMin, uMax,
+                        groundZ, foundationBottomZ, foundationTopZ, zModelMax,
+                        visibleLevels, scaleFt, bodyTextType, thinStyle, settings, out double leftmostMarkU);
+
+                    // Если многоярусные отметки вышли левее текущего CropBox — расширяем левую границу, НЕ трогая Z!
+                    ExpandSectionCropBoxSafely(sec, reqMinX: leftmostMarkU - (4.0 * scaleFt), reqMaxX: null, reqMinY: null, reqMaxY: null);
+                }, rep, "Высотные отметки", useExistingTransaction);
+            }
+
+            // ШАГ 4: Вертикальные размеры СПРАВА (изолированы — дефектная грань на 15-этажке никогда не откатит разрез!)
+            if (settings.AddVerticalDimensions && gostDimType != null)
+            {
+                RunIsolatedStep(doc, $"Вертикальные размеры разреза «{sec.Name}»", () =>
+                {
+                    (int addedV, int dupV) = PlaceVerticalSectionDimensions(
+                        doc, sec, gostDimType, origin, rightDir, upDir, uMax,
+                        visibleLevels, zModelMax, foundationBottomZ, groundZ, scaleFt);
+                    rep.DimensionsAdded += addedV;
+                    rep.DimensionsSkippedDuplicate += dupV;
+                }, rep, "Вертикальные размеры", useExistingTransaction);
+            }
+
+            // ШАГ 5: Горизонтальные размеры СНИЗУ (строго по параллельным осям)
+            if (settings.AddHorizontalAxisDimensions && gostDimType != null && visibleGrids.Count >= 2)
+            {
+                RunIsolatedStep(doc, $"Горизонтальные размеры разреза «{sec.Name}»", () =>
+                {
+                    (int addedH, int dupH) = PlaceHorizontalAxisDimensions(
+                        doc, sec, gostDimType, origin, rightDir, upDir, viewDir, visibleGrids, groundZ, scaleFt);
+                    rep.DimensionsAdded += addedH;
+                    rep.DimensionsSkippedDuplicate += dupH;
+                }, rep, "Горизонтальные размеры осей", useExistingTransaction);
+            }
+
+            // ШАГ 6: Подписи помещений (нативный RoomTag только для реально рассечённых помещений, либо текстовый fallback)
+            if (settings.TagRooms)
+            {
+                RunIsolatedStep(doc, $"Подписи помещений разреза «{sec.Name}»", () =>
+                {
+                    (int tagsAdded, int notesAdded) = TagRoomsInSection(
+                        doc, sec, roomTagSymbol, bodyTextType, origin, rightDir, upDir, viewDir, uMin, uMax, scaleFt);
+                    rep.RoomTagsAdded = tagsAdded;
+                    rep.RoomNotesFallbackAdded = notesAdded;
+                }, rep, "Марки помещений", useExistingTransaction);
+            }
+
+            // ШАГ 7: Многослойные выноски конструкций (наружная стена, кровля, пол 1-го этажа)
+            if (settings.AddMultilayerCallouts && bodyTextType != null)
+            {
+                RunIsolatedStep(doc, $"Выноски конструкций разреза «{sec.Name}»", () =>
+                {
+                    rep.MultilayerCalloutsAdded = PlaceMultilayerConstructionCallouts(
+                        doc, sec, origin, rightDir, upDir, uMin, uMax, groundZ, zModelMax,
+                        modelCallouts, scaleFt, titleTextType ?? bodyTextType, bodyTextType, thinStyle,
+                        out double calloutMaxU, out double calloutMaxV, out double calloutMinV);
+
+                    double marginFt = 6.0 * scaleFt;
+                    ExpandSectionCropBoxSafely(
+                        sec,
+                        reqMinX: null,
+                        reqMaxX: calloutMaxU + marginFt,
+                        reqMinY: calloutMinV - marginFt,
+                        reqMaxY: calloutMaxV + marginFt);
+                }, rep, "Выноски составов конструкций", useExistingTransaction);
+            }
+
+            // ШАГ 8: Маркировка колонн (К-1) и ригелей (Р-1) по ГОСТ 21.501-2018
             if (settings.MarkColumnsAndBeams && bodyTextType != null)
             {
-                doc.Regenerate();
-                (int colMarks, int beamMarks) = MarkColumnsAndBeamsInSection(
-                    doc, sec, origin, rightDir, upDir, viewDir, uMin, uMax, groundZ, zModelMax,
-                    scaleFt, structMarkTextType ?? titleTextType ?? bodyTextType, bodyTextType,
-                    thinStyle, wideStyle, settings, structMarks);
-                rep.ColumnMarksAdded = colMarks;
-                rep.BeamMarksAdded = beamMarks;
+                RunIsolatedStep(doc, $"Маркировка колонн и ригелей разреза «{sec.Name}»", () =>
+                {
+                    doc.Regenerate();
+                    (int colMarks, int beamMarks) = MarkColumnsAndBeamsInSection(
+                        doc, sec, origin, rightDir, upDir, viewDir, uMin, uMax, groundZ, zModelMax,
+                        scaleFt, structMarkTextType ?? titleTextType ?? bodyTextType, bodyTextType,
+                        thinStyle, wideStyle, settings, structMarks);
+                    rep.ColumnMarksAdded = colMarks;
+                    rep.BeamMarksAdded = beamMarks;
+                }, rep, "Марки колонн и ригелей", useExistingTransaction);
             }
 
-            // Е. Если разрез размещён на листе — центрируем в рабочей области БЕЗ изменения масштаба и БЕЗ пересечения штампа
+            // ШАГ 9: Центрирование на листе БЕЗ изменения масштаба и БЕЗ пересечения штампа
             if (settings.CenterOnSheetWithoutChangingScale)
             {
-                rep.CenteredOnSheet = CenterSectionViewportOnSheet(doc, sec, modelCallouts);
+                RunIsolatedStep(doc, $"Центрирование разреза «{sec.Name}» на листе", () =>
+                {
+                    rep.CenteredOnSheet = CenterSectionViewportOnSheet(doc, sec, modelCallouts);
+                }, rep, "Центрирование на листе", useExistingTransaction);
             }
+
+            return true;
+        }
+
+        private static void ExpandSectionCropBoxSafely(
+            ViewSection sec,
+            double? reqMinX,
+            double? reqMaxX,
+            double? reqMinY,
+            double? reqMaxY)
+        {
+            try
+            {
+                BoundingBoxXYZ? cbNow = sec.CropBox;
+                if (cbNow == null) return;
+
+                double newMinX = reqMinX.HasValue ? Math.Min(cbNow.Min.X, reqMinX.Value) : cbNow.Min.X;
+                double newMaxX = reqMaxX.HasValue ? Math.Max(cbNow.Max.X, reqMaxX.Value) : cbNow.Max.X;
+                double newMinY = reqMinY.HasValue ? Math.Min(cbNow.Min.Y, reqMinY.Value) : cbNow.Min.Y;
+                double newMaxY = reqMaxY.HasValue ? Math.Max(cbNow.Max.Y, reqMaxY.Value) : cbNow.Max.Y;
+
+                if (newMinX < cbNow.Min.X - 1e-4 || newMaxX > cbNow.Max.X + 1e-4 ||
+                    newMinY < cbNow.Min.Y - 1e-4 || newMaxY > cbNow.Max.Y + 1e-4)
+                {
+                    sec.CropBox = new BoundingBoxXYZ
+                    {
+                        Transform = cbNow.Transform,
+                        Min = new XYZ(newMinX, newMinY, cbNow.Min.Z),
+                        Max = new XYZ(newMaxX, newMaxY, cbNow.Max.Z)
+                    };
+                }
+            }
+            catch { }
         }
 
         #endregion
@@ -662,6 +886,12 @@ namespace RevitViewPlacer
                 View created = sampleSection.CreateViewTemplate();
                 try { created.Name = settings.ViewTemplateName; } catch { }
 
+                // Возвращаем исходный шаблон (если был), чтобы не оставлять сырые переопределения при сбое отдельного шага
+                if (prevTpl != ElementId.InvalidElementId)
+                {
+                    try { sampleSection.ViewTemplateId = prevTpl; } catch { }
+                }
+
                 ConfigureSectionTemplateSettings(doc, created, settings);
                 createdLog.Add($"Создан шаблон вида «{created.Name}»");
                 return created;
@@ -679,15 +909,25 @@ namespace RevitViewPlacer
         {
             ApplyDirectViewGraphics(doc, template, settings);
 
-            // Исключаем Far Clip Offset из жёсткого контроля шаблона, чтобы каждый разрез сохранял свою глубину
+            // Исключаем Far Clip Offset, Масштаб и Scope Box из жёсткого контроля шаблона,
+            // чтобы каждый разрез (в т.ч. высотное здание в М 1:200 / 1:250) сохранял свою глубину и масштаб!
             try
             {
                 ICollection<ElementId> nonControlled = template.GetNonControlledTemplateParameterIds();
                 HashSet<ElementId> updated = [.. nonControlled];
-                Parameter? farOffParam = template.get_Parameter(BuiltInParameter.VIEWER_BOUND_OFFSET_FAR);
-                if (farOffParam != null) updated.Add(farOffParam.Id);
-                Parameter? farActParam = template.get_Parameter(BuiltInParameter.VIEWER_BOUND_ACTIVE_FAR);
-                if (farActParam != null) updated.Add(farActParam.Id);
+                BuiltInParameter[] freeParams =
+                [
+                    BuiltInParameter.VIEWER_BOUND_OFFSET_FAR,
+                    BuiltInParameter.VIEWER_BOUND_ACTIVE_FAR,
+                    BuiltInParameter.VIEW_SCALE_PULLDOWN_METRIC,
+                    BuiltInParameter.VIEW_SCALE,
+                    BuiltInParameter.VIEWER_VOLUME_OF_INTEREST_CROP
+                ];
+                foreach (BuiltInParameter bip in freeParams)
+                {
+                    Parameter? p = template.get_Parameter(bip);
+                    if (p != null) updated.Add(p.Id);
+                }
                 template.SetNonControlledTemplateParameterIds(updated);
             }
             catch { }
@@ -764,11 +1004,12 @@ namespace RevitViewPlacer
                 catch { }
             }
 
-            // 3. Переопределения графики разреза (архитектурный стиль со сплошной заливкой):
-            //    А) Ригели, колонны, стены, пол и фундамент — сплошная ЧЁРНАЯ заливка (Solid Fill, RGB 0,0,0).
-            //    Б) Кровля и потолок — сплошная СЕРАЯ заливка (Solid Fill, RGB 155,155,155) с полупрозрачностью,
-            //       чтобы не перекрывать чёрные ригели.
-            //    В) Ограждения, двери, окна, лестницы — тонкие серые линии второго плана.
+            // 3. Переопределения графики разреза (архитектурный стиль):
+            //    А) ТОЛЬКО колонны и ригели — сплошная ЧЁРНАЯ заливка (Solid Fill, RGB 0,0,0), чтобы несущий каркас чётко читался.
+            //    Б) Полы (перекрытия), кровля и потолок — сплошная СЕРАЯ заливка (Solid Fill, RGB 155,155,155) с полупрозрачностью,
+            //       чтобы не сливаться с чёрными ригелями и колоннами.
+            //    В) Стены и фундамент — без сплошной чёрной заливки (жирный чёрный контур сечения + штриховка материала по ГОСТ).
+            //    Г) Ограждения, двери, окна, лестницы — тонкие серые линии второго плана.
             Color pureBlack = new Color(0, 0, 0);
             Color roofGrayFill = new Color(155, 155, 155);
             Color roofGrayLine = new Color(75, 75, 75);
@@ -783,43 +1024,33 @@ namespace RevitViewPlacer
                     catch { return false; }
                 });
 
-            // 3.1. Стены, пол (перекрытия), фундамент — сплошная ЧЁРНАЯ заливка в разрезе (Cut)
-            //      (проекционные грани стен на заднем плане остаются белыми/светлыми, как на референсе!)
-            OverrideGraphicSettings solidBlackCutOgs = new OverrideGraphicSettings();
-            solidBlackCutOgs.SetCutLineWeight(4);
-            solidBlackCutOgs.SetCutLineColor(pureBlack);
-            solidBlackCutOgs.SetProjectionLineWeight(1);
-            solidBlackCutOgs.SetProjectionLineColor(backgroundGrayLine);
-            if (patSolid != null)
-            {
-                solidBlackCutOgs.SetCutForegroundPatternId(patSolid.Id);
-                solidBlackCutOgs.SetCutForegroundPatternColor(pureBlack);
-                solidBlackCutOgs.SetCutForegroundPatternVisible(true);
-                solidBlackCutOgs.SetCutBackgroundPatternId(patSolid.Id);
-                solidBlackCutOgs.SetCutBackgroundPatternColor(pureBlack);
-                solidBlackCutOgs.SetCutBackgroundPatternVisible(true);
-            }
+            // 3.1. Стены и фундамент — чистый жирный чёрный контур сечения без сплошной чёрной заливки
+            //      (сохраняется нормативная штриховка материала по ГОСТ, не перебивая чёрные колонны и ригели!)
+            OverrideGraphicSettings wallFoundCutOgs = new OverrideGraphicSettings();
+            wallFoundCutOgs.SetCutLineWeight(4);
+            wallFoundCutOgs.SetCutLineColor(pureBlack);
+            wallFoundCutOgs.SetProjectionLineWeight(1);
+            wallFoundCutOgs.SetProjectionLineColor(backgroundGrayLine);
 
-            BuiltInCategory[] blackCutCats =
+            BuiltInCategory[] contourOnlyCutCats =
             [
                 BuiltInCategory.OST_Walls,
-                BuiltInCategory.OST_Floors,
                 BuiltInCategory.OST_StructuralFoundation
             ];
 
-            foreach (BuiltInCategory cat in blackCutCats)
+            foreach (BuiltInCategory cat in contourOnlyCutCats)
             {
                 try
                 {
                     ElementId id = new ElementId(cat);
                     if (view.IsCategoryOverridable(id))
-                        view.SetCategoryOverrides(id, solidBlackCutOgs);
+                        view.SetCategoryOverrides(id, wallFoundCutOgs);
                 }
                 catch { }
             }
 
-            // 3.2. Колонны и ригели — сплошная ЧЁРНАЯ заливка КАК в разрезе (Cut), ТАК и на видимой грани (Surface),
-            //      чтобы все колонны и продольные ригели в разрезе были полностью окрашены в чёрный цвет!
+            // 3.2. Колонны и ригели — ЕДИНСТВЕННЫЕ категории со сплошной ЧЁРНОЙ заливкой (Cut + Surface),
+            //      чтобы весь несущий каркас колонн и ригелей в разрезе контрастно выделялся!
             OverrideGraphicSettings solidBlackFullOgs = new OverrideGraphicSettings();
             solidBlackFullOgs.SetCutLineWeight(4);
             solidBlackFullOgs.SetCutLineColor(pureBlack);
@@ -860,31 +1091,31 @@ namespace RevitViewPlacer
                 catch { }
             }
 
-            // 3.3. Кровля и потолок — сплошная СЕРАЯ заливка (Solid Fill, RGB 155,155,155) с лёгкой прозрачностью,
-            //      чтобы они красиво отделялись серым и не перекрывали чёрные ригели!
-            OverrideGraphicSettings solidGrayRoofCeilingOgs = new OverrideGraphicSettings();
-            solidGrayRoofCeilingOgs.SetCutLineWeight(2);
-            solidGrayRoofCeilingOgs.SetCutLineColor(roofGrayLine);
-            solidGrayRoofCeilingOgs.SetProjectionLineWeight(1);
-            solidGrayRoofCeilingOgs.SetProjectionLineColor(backgroundGrayLine);
+            // 3.3. Полы (перекрытия), кровля и потолок — сплошная СЕРАЯ заливка (Solid Fill, RGB 155,155,155) с лёгкой прозрачностью,
+            //      чтобы плиты и кровля аккуратно отделялись серым и не перекрывали чёрные ригели и колонны!
+            OverrideGraphicSettings solidGraySlabRoofOgs = new OverrideGraphicSettings();
+            solidGraySlabRoofOgs.SetCutLineWeight(2);
+            solidGraySlabRoofOgs.SetCutLineColor(roofGrayLine);
+            solidGraySlabRoofOgs.SetProjectionLineWeight(1);
+            solidGraySlabRoofOgs.SetProjectionLineColor(backgroundGrayLine);
             if (patSolid != null)
             {
-                solidGrayRoofCeilingOgs.SetCutForegroundPatternId(patSolid.Id);
-                solidGrayRoofCeilingOgs.SetCutForegroundPatternColor(roofGrayFill);
-                solidGrayRoofCeilingOgs.SetCutForegroundPatternVisible(true);
-                solidGrayRoofCeilingOgs.SetCutBackgroundPatternId(patSolid.Id);
-                solidGrayRoofCeilingOgs.SetCutBackgroundPatternColor(roofGrayFill);
-                solidGrayRoofCeilingOgs.SetCutBackgroundPatternVisible(true);
+                solidGraySlabRoofOgs.SetCutForegroundPatternId(patSolid.Id);
+                solidGraySlabRoofOgs.SetCutForegroundPatternColor(roofGrayFill);
+                solidGraySlabRoofOgs.SetCutForegroundPatternVisible(true);
+                solidGraySlabRoofOgs.SetCutBackgroundPatternId(patSolid.Id);
+                solidGraySlabRoofOgs.SetCutBackgroundPatternColor(roofGrayFill);
+                solidGraySlabRoofOgs.SetCutBackgroundPatternVisible(true);
             }
-            solidGrayRoofCeilingOgs.SetSurfaceTransparency(35);
+            solidGraySlabRoofOgs.SetSurfaceTransparency(35);
 
-            foreach (BuiltInCategory cat in new[] { BuiltInCategory.OST_Roofs, BuiltInCategory.OST_Ceilings })
+            foreach (BuiltInCategory cat in new[] { BuiltInCategory.OST_Floors, BuiltInCategory.OST_Roofs, BuiltInCategory.OST_Ceilings })
             {
                 try
                 {
                     ElementId id = new ElementId(cat);
                     if (view.IsCategoryOverridable(id))
-                        view.SetCategoryOverrides(id, solidGrayRoofCeilingOgs);
+                        view.SetCategoryOverrides(id, solidGraySlabRoofOgs);
                 }
                 catch { }
             }
@@ -1130,7 +1361,7 @@ namespace RevitViewPlacer
                 .Where(g => !g.ViewSpecific)
                 .ToList();
 
-            double uPad = MmToFeet(1800.0);
+            double uPad = MmToFeet(6000.0);
             List<(Grid Grid, double U)> matching = [];
             HashSet<ElementId> keepIds = [];
 
@@ -1164,25 +1395,12 @@ namespace RevitViewPlacer
 
             matching.Sort((a, b) => a.U.CompareTo(b.U));
 
-            // Оставляем все пересекающие оси + гарантированно крайние (дедуплицируем только почти совпавшие < 200 мм)
+            // Оставляем ВСЕ пересекающие оси (исключаем только буквально совпавшие дубликаты < 50 мм)
             List<(Grid Grid, double U)> selected = [];
-            double dupTol = MmToFeet(200.0);
+            double dupTol = MmToFeet(50.0);
             for (int i = 0; i < matching.Count; i++)
             {
-                bool isFirst = i == 0;
-                bool isLast = i == matching.Count - 1;
-                if (isFirst || selected.Count == 0)
-                {
-                    selected.Add(matching[i]);
-                }
-                else if (isLast)
-                {
-                    if (Math.Abs(matching[i].U - selected[^1].U) < dupTol && selected.Count > 1)
-                        selected[^1] = matching[i];
-                    else if (Math.Abs(matching[i].U - selected[^1].U) >= dupTol)
-                        selected.Add(matching[i]);
-                }
-                else if (Math.Abs(matching[i].U - selected[^1].U) >= dupTol)
+                if (selected.Count == 0 || Math.Abs(matching[i].U - selected[^1].U) >= dupTol)
                 {
                     selected.Add(matching[i]);
                 }
@@ -1209,9 +1427,11 @@ namespace RevitViewPlacer
 
             // Выставляем 2D-границы осей: пузырь СТРОГО ВНИЗУ, ниже линии земли и двух цепочек размеров (-25 мм)
             double zBot = groundZ - (25.0 * scaleFt);
-            double zTop = roofZ + (6.0 * scaleFt);
+            double zTop = Math.Max(roofZ + (6.0 * scaleFt), zBot + MmToFeet(3000.0));
             double minBubbleDist = 9.5 * scaleFt;
+            double maxLeaderOffset = 16.0 * scaleFt;
             double lastBubbleU = double.MinValue;
+            int staggerRow = 0;
 
             foreach (var (g, u) in selected)
             {
@@ -1231,11 +1451,13 @@ namespace RevitViewPlacer
 
                         XYZ pBot = new XYZ(baseXY.X, baseXY.Y, zBot);
                         XYZ pTop = new XYZ(baseXY.X, baseXY.Y, zTop);
-                        Line newLine = end0IsBottom ? Line.CreateBound(pBot, pTop) : Line.CreateBound(pTop, pBot);
-
-                        if (g.IsCurveValidInView(DatumExtentType.ViewSpecific, sec, newLine))
+                        if (pBot.DistanceTo(pTop) > 0.5)
                         {
-                            g.SetCurveInView(DatumExtentType.ViewSpecific, sec, newLine);
+                            Line newLine = end0IsBottom ? Line.CreateBound(pBot, pTop) : Line.CreateBound(pTop, pBot);
+                            if (g.IsCurveValidInView(DatumExtentType.ViewSpecific, sec, newLine))
+                            {
+                                g.SetCurveInView(DatumExtentType.ViewSpecific, sec, newLine);
+                            }
                         }
 
                         DatumEnds botEnd = end0IsBottom ? DatumEnds.End0 : DatumEnds.End1;
@@ -1243,27 +1465,35 @@ namespace RevitViewPlacer
                         try { g.ShowBubbleInView(botEnd, sec); } catch { }
                         try { g.HideBubbleInView(topEnd, sec); } catch { }
 
-                        // Автоотвод кружка оси, если соседние оси ближе 9.5 мм на листе
+                        // Автоотвод кружка оси, если соседние оси ближе 9.5 мм на листе (с ограничением вылета на крупных зданиях!)
                         if (u - lastBubbleU < minBubbleDist)
                         {
                             double shiftedU = lastBubbleU + minBubbleDist;
                             double du = shiftedU - u;
+                            if (du > maxLeaderOffset)
+                            {
+                                // При плотной сетке 15+ осей сбрасываем каскад на второй нижний ряд, чтобы кружки не улетали вправо
+                                staggerRow = (staggerRow + 1) % 2;
+                                du = Math.Min(du, maxLeaderOffset);
+                            }
+                            double extraDrop = staggerRow * (8.5 * scaleFt);
                             try
                             {
                                 Leader? leader = g.GetLeader(botEnd, sec) ?? g.AddLeader(botEnd, sec);
                                 if (leader != null)
                                 {
                                     XYZ anc = leader.Anchor;
-                                    leader.Elbow = anc + (du * rightDir) - ((3.0 * scaleFt) * upDir);
-                                    leader.End = anc + (du * rightDir) - ((6.5 * scaleFt) * upDir);
+                                    leader.Elbow = anc + (du * rightDir) - (((3.0 * scaleFt) + extraDrop) * upDir);
+                                    leader.End = anc + (du * rightDir) - (((6.5 * scaleFt) + extraDrop) * upDir);
                                     g.SetLeader(botEnd, sec, leader);
-                                    lastBubbleU = shiftedU;
+                                    lastBubbleU = u + du;
                                 }
                             }
                             catch { lastBubbleU = u; }
                         }
                         else
                         {
+                            staggerRow = 0;
                             lastBubbleU = u;
                         }
                     }
@@ -1359,9 +1589,12 @@ namespace RevitViewPlacer
             double scaleFt,
             TextNoteType bodyTextType,
             GraphicsStyle? thinStyle,
-            SectionGostSettings settings)
+            SectionGostSettings settings,
+            out double leftmostUUsed)
         {
+            leftmostUUsed = uMin - (24.0 * scaleFt);
             List<double> rawZs = [];
+            bool isTallBuilding = refLevels.Count >= 6 || (zModelMax - groundZ) > MmToFeet(18000.0);
 
             // 1. Низ и верх фундамента, отметка земли
             if (foundationBottomZ.HasValue) rawZs.Add(foundationBottomZ.Value);
@@ -1374,13 +1607,13 @@ namespace RevitViewPlacer
                 rawZs.Add(lvl.Elevation);
             }
 
-            // 3. Реальные отметки верха перекрытий, кровель и ограждения террасы на этом разрезе
-            foreach (BuiltInCategory cat in new[]
-            {
-                BuiltInCategory.OST_Floors,
-                BuiltInCategory.OST_Roofs,
-                BuiltInCategory.OST_StairsRailing
-            })
+            // 3. Для невысоких зданий — дополнительно берём верх перекрытий/кровель/ограждений;
+            //    для многоэтажек (6+ этажей) берём только кровли (иначе 60+ промежуточных плит и перил перегружают чертёж!)
+            BuiltInCategory[] extraCats = isTallBuilding
+                ? [BuiltInCategory.OST_Roofs]
+                : [BuiltInCategory.OST_Floors, BuiltInCategory.OST_Roofs, BuiltInCategory.OST_StairsRailing];
+
+            foreach (BuiltInCategory cat in extraCats)
             {
                 foreach (Element el in new FilteredElementCollector(doc, sec.Id)
                     .OfCategory(cat)
@@ -1396,10 +1629,10 @@ namespace RevitViewPlacer
 
             rawZs.Add(zModelMax);
 
-            // Сортируем и объединяем совпадающие высоты (допуск 45 мм)
+            // Сортируем и объединяем совпадающие высоты (на высотных зданиях — шаг склейки 250 мм для читаемости!)
             rawZs.Sort();
             List<double> uniqueZs = [];
-            double mergeTolFt = MmToFeet(45.0);
+            double mergeTolFt = isTallBuilding ? MmToFeet(250.0) : MmToFeet(45.0);
             foreach (double z in rawZs)
             {
                 if (uniqueZs.Count == 0 || (z - uniqueZs[^1]) >= mergeTolFt)
@@ -1442,6 +1675,7 @@ namespace RevitViewPlacer
 
                 double uTip = baseUMark - (chosenTier * stepHorizFt);
                 double vTip = z - origin.Z;
+                leftmostUUsed = Math.Min(leftmostUUsed, uTip - (13.0 * scaleFt));
 
                 // Короткая тонкая выносная от края здания до знака высотной отметки (НЕ перечёркивает сам разрез!)
                 try
@@ -1493,10 +1727,10 @@ namespace RevitViewPlacer
         {
             int added = 0;
             int skippedDup = 0;
+            bool isTallBuilding = visibleLevels.Count >= 6 || (roofZ - groundZ) > MmToFeet(18000.0);
 
-            // Собираем упорядоченные по высоте пары (Z, Reference) напрямую по граням 3D-геометрии модели
-            // (так вертикальные размеры остаются на 100% видимыми и ассоциативными даже при скрытых уровнях OST_Levels!):
-            // низ и верх фундамента + перекрытия/полы + кровли + верх ограждения террасы + верх парапета/стен
+            // Собираем упорядоченные по высоте пары (Z, Reference) напрямую по СТРОГО горизонтальным граням 3D-геометрии
+            // (наклонные грани и symbol-ссылки отфильтрованы, чтобы на крупных зданиях никогда не падал NewDimension!)
             List<(double Z, Reference Ref)> refPoints = [];
 
             if (foundationBottomZ.HasValue)
@@ -1516,10 +1750,14 @@ namespace RevitViewPlacer
                 }
             }
 
-            // Все уникальные верхние горизонтальные грани перекрытий, кровель и ограждений на разрезе
-            CollectUniqueTopFaceReferencesInSection(doc, sec, BuiltInCategory.OST_Floors, refPoints);
-            CollectUniqueTopFaceReferencesInSection(doc, sec, BuiltInCategory.OST_Roofs, refPoints);
-            CollectUniqueTopFaceReferencesInSection(doc, sec, BuiltInCategory.OST_StairsRailing, refPoints, minZFilter: groundZ + MmToFeet(2400.0));
+            // Все уникальные верхние строго горизонтальные грани перекрытий и кровель (перила на многоэтажках не берём!)
+            double mergeTol = isTallBuilding ? MmToFeet(250.0) : MmToFeet(45.0);
+            CollectUniqueTopFaceReferencesInSection(doc, sec, BuiltInCategory.OST_Floors, refPoints, mergeTolFt: mergeTol);
+            CollectUniqueTopFaceReferencesInSection(doc, sec, BuiltInCategory.OST_Roofs, refPoints, mergeTolFt: mergeTol);
+            if (!isTallBuilding)
+            {
+                CollectUniqueTopFaceReferencesInSection(doc, sec, BuiltInCategory.OST_StairsRailing, refPoints, minZFilter: groundZ + MmToFeet(2400.0), mergeTolFt: mergeTol);
+            }
 
             if (refPoints.Count < 2)
             {
@@ -1531,13 +1769,10 @@ namespace RevitViewPlacer
                 }
             }
 
-            _ = visibleLevels;
-            _ = roofZ;
-
-            // Фильтруем совпадающие по Z (< 45 мм), чтобы никогда не создавать размеры нулевой длины!
+            // Фильтруем совпадающие по Z, чтобы никогда не создавать размеры нулевой длины!
             refPoints.Sort((a, b) => a.Z.CompareTo(b.Z));
             List<(double Z, Reference Ref)> cleanRefs = [];
-            double zeroLenTol = MmToFeet(45.0);
+            double zeroLenTol = mergeTol;
 
             foreach (var rp in refPoints)
             {
@@ -1545,6 +1780,30 @@ namespace RevitViewPlacer
                 {
                     cleanRefs.Add(rp);
                 }
+            }
+
+            // Для небоскрёбов ограничиваем число сегментов цепочки до 26 (обязательно сохраняя низ, верх и этажные уровни)
+            if (cleanRefs.Count > 26)
+            {
+                List<(double Z, Reference Ref)> thinned = [cleanRefs[0]];
+                double minGap = (cleanRefs[^1].Z - cleanRefs[0].Z) / 24.0;
+                for (int i = 1; i < cleanRefs.Count - 1; i++)
+                {
+                    bool nearLevel = visibleLevels.Any(l => Math.Abs(l.Elevation - cleanRefs[i].Z) < MmToFeet(350.0));
+                    if (nearLevel || (cleanRefs[i].Z - thinned[^1].Z) >= minGap)
+                    {
+                        thinned.Add(cleanRefs[i]);
+                    }
+                }
+                if ((cleanRefs[^1].Z - thinned[^1].Z) < MmToFeet(100.0) && thinned.Count > 1)
+                {
+                    thinned[^1] = cleanRefs[^1];
+                }
+                else
+                {
+                    thinned.Add(cleanRefs[^1]);
+                }
+                cleanRefs = thinned;
             }
 
             if (cleanRefs.Count < 2) return (0, 0);
@@ -1559,6 +1818,7 @@ namespace RevitViewPlacer
             double uTotal = uMax + (20.0 * scaleFt);
             double vStart = cleanRefs.First().Z - origin.Z;
             double vEnd = cleanRefs.Last().Z - origin.Z;
+            if (Math.Abs(vEnd - vStart) < MmToFeet(100.0)) return (0, 0);
 
             // 1. Вертикальная цепочка промежуточных высот
             Line stepLine = Line.CreateBound(
@@ -1618,6 +1878,7 @@ namespace RevitViewPlacer
             XYZ origin,
             XYZ rightDir,
             XYZ upDir,
+            XYZ viewDir,
             List<(Grid Grid, double U)> visibleGrids,
             double groundZ,
             double scaleFt)
@@ -1625,15 +1886,39 @@ namespace RevitViewPlacer
             int added = 0;
             int skippedDup = 0;
 
-            // Отфильтровываем совпадающие по U (< 15 мм) — никаких нулевых размеров!
+            // Включаем в горизонтальный размер ТОЛЬКО строго параллельные и видимые оси (исключаем косые/повернутые оси стилобата!)
             List<(Grid Grid, double U)> clean = [];
             double zeroTol = MmToFeet(15.0);
+            XYZ? refGridDir = null;
+
             foreach (var g in visibleGrids.OrderBy(x => x.U))
             {
-                if (clean.Count == 0 || (g.U - clean[^1].U) >= zeroTol)
+                try
                 {
-                    clean.Add(g);
+                    if (g.Grid.IsHidden(sec)) continue;
+                    if (g.Grid.Curve is not Line gLine) continue;
+                    XYZ gDir = new XYZ(gLine.Direction.X, gLine.Direction.Y, 0.0);
+                    if (gDir.GetLength() < 1e-4) continue;
+                    gDir = gDir.Normalize();
+
+                    // Строго перпендикулярно плоскости разреза (параллельно viewDir)
+                    if (Math.Abs(gDir.DotProduct(viewDir)) < 0.999) continue;
+
+                    if (refGridDir == null)
+                    {
+                        refGridDir = gDir;
+                    }
+                    else if (Math.Abs(gDir.DotProduct(refGridDir)) < 0.9995)
+                    {
+                        continue;
+                    }
+
+                    if (clean.Count == 0 || (g.U - clean[^1].U) >= zeroTol)
+                    {
+                        clean.Add(g);
+                    }
                 }
+                catch { }
             }
 
             if (clean.Count < 2) return (0, 0);
@@ -1646,6 +1931,7 @@ namespace RevitViewPlacer
 
             double uStart = clean.First().U;
             double uEnd = clean.Last().U;
+            if (Math.Abs(uEnd - uStart) < MmToFeet(100.0)) return (0, 0);
             double vStep = (groundZ - origin.Z) - (9.0 * scaleFt);
             double vTotal = (groundZ - origin.Z) - (16.5 * scaleFt);
 
@@ -1778,12 +2064,16 @@ namespace RevitViewPlacer
                 if (rt.Room != null) taggedRoomIds.Add(rt.Room.Id.Value);
             }
 
-            // Помещения, которые реально пересекает секущая плоскость разреза
-            List<(Room Room, double U, double V, XYZ WorldPt)> cutRooms = [];
+            // Помещения, реально видимые на этом разрезе и пересекающие секущую плоскость (НЕ сканируем весь 20-этажный проект вслепую!)
+            List<(Room Room, double U, double V, XYZ WorldPt, double Area)> cutRooms = [];
+            BoundingBoxXYZ? secCb = sec.CropBox;
+            XYZ cutPlaneOrigin = secCb != null
+                ? secCb.Transform.OfPoint(new XYZ(0.0, 0.0, secCb.Max.Z))
+                : origin;
             double depthBehindCut = MmToFeet(2000.0);
             double depthInFront = MmToFeet(300.0);
 
-            foreach (Room room in new FilteredElementCollector(doc)
+            foreach (Room room in new FilteredElementCollector(doc, sec.Id)
                 .OfCategory(BuiltInCategory.OST_Rooms)
                 .WhereElementIsNotElementType()
                 .OfType<Room>())
@@ -1806,7 +2096,7 @@ namespace RevitViewPlacer
                 double rUMin = double.MaxValue, rUMax = double.MinValue;
                 foreach (XYZ c in corners)
                 {
-                    double dz = (c - origin).DotProduct(viewDir); // 0 = секущая плоскость, <0 = вглубь разреза
+                    double dz = (c - cutPlaneOrigin).DotProduct(viewDir); // 0 = секущая плоскость, <0 = вглубь разреза
                     double du = (c - origin).DotProduct(rightDir);
                     zDepthMin = Math.Min(zDepthMin, dz);
                     zDepthMax = Math.Max(zDepthMax, dz);
@@ -1818,20 +2108,47 @@ namespace RevitViewPlacer
                 bool intersectsCut = zDepthMin <= depthInFront && zDepthMax >= -depthBehindCut;
                 if (!intersectsCut) continue;
 
-                double uMid = Math.Max(uMin + MmToFeet(300.0), Math.Min(uMax - MmToFeet(300.0), (rUMin + rUMax) * 0.5));
-                double vMid = ((bb.Min.Z + bb.Max.Z) * 0.5) - origin.Z;
-                XYZ worldMid = origin + (uMid * rightDir) + (vMid * upDir);
+                // Берём реальную точку внутри помещения (приоритетно LocationPoint, иначе центр bbox)
+                double zMid = (bb.Min.Z + bb.Max.Z) * 0.5;
+                XYZ basePt = (room.Location is LocationPoint lp)
+                    ? new XYZ(lp.Point.X, lp.Point.Y, zMid)
+                    : new XYZ((bb.Min.X + bb.Max.X) * 0.5, (bb.Min.Y + bb.Max.Y) * 0.5, zMid);
 
-                cutRooms.Add((room, uMid, vMid, worldMid));
+                double uMid = Math.Max(uMin + MmToFeet(300.0), Math.Min(uMax - MmToFeet(300.0), (basePt - origin).DotProduct(rightDir)));
+                double vMid = zMid - origin.Z;
+                XYZ worldMid = cutPlaneOrigin + ((uMid - ((cutPlaneOrigin - origin).DotProduct(rightDir))) * rightDir) + ((zMid - cutPlaneOrigin.Z) * upDir);
+
+                // Проверяем, что точка марки реально лежит внутри контура помещения (устраняет поток ошибок «Room Tag is outside of its Room»!)
+                bool insideRoom = false;
+                try { insideRoom = room.IsPointInRoom(worldMid) || room.IsPointInRoom(basePt); } catch { }
+                if (!insideRoom) continue;
+
+                XYZ tagPt = worldMid;
+                try
+                {
+                    if (!room.IsPointInRoom(worldMid) && room.IsPointInRoom(basePt))
+                    {
+                        tagPt = basePt;
+                    }
+                }
+                catch { }
+
+                cutRooms.Add((room, uMid, vMid, tagPt, room.Area));
             }
 
-            // Устраняем наложение подписей соседних помещений на разрезе
+            // Устраняем наложение подписей соседних помещений на разрезе (и ограничиваем до 36 марок для небоскрёбов!)
             List<(double U, double V)> placedCenters = [];
             double minSepU = 14.0 * scaleFt;
             double minSepV = 6.5 * scaleFt;
+            const int maxRoomLabelsPerSection = 36;
 
-            foreach (var item in cutRooms.OrderBy(r => r.V).ThenBy(r => r.U))
+            IEnumerable<(Room Room, double U, double V, XYZ WorldPt, double Area)> orderedRooms = cutRooms.Count > maxRoomLabelsPerSection
+                ? cutRooms.OrderByDescending(r => r.Area)
+                : cutRooms.OrderBy(r => r.V).ThenBy(r => r.U);
+
+            foreach (var item in orderedRooms)
             {
+                if (tagsAdded + notesAdded >= maxRoomLabelsPerSection) break;
                 if (placedCenters.Any(p => Math.Abs(p.U - item.U) < minSepU && Math.Abs(p.V - item.V) < minSepV))
                     continue;
 
@@ -2392,9 +2709,12 @@ namespace RevitViewPlacer
             List<(double U, double V, string Mark)> placedBeamMarks = [];
             double minBeamSepU = 24.0 * scaleFt;
             double minBeamSepV = 12.0 * scaleFt;
+            const int maxBeamMarksPerSection = 18;
+            const int maxColMarksPerSection = 18;
 
             foreach (ProjectedStructuralItem b in longBeams)
             {
+                if (beamMarksAdded >= maxBeamMarksPerSection && markedBeamTypes.Contains(b.Mark)) continue;
                 bool alreadySameNear = placedBeamMarks.Any(p =>
                     p.Mark.Equals(b.Mark, StringComparison.OrdinalIgnoreCase) &&
                     Math.Abs(p.U - b.UMid) < minBeamSepU &&
@@ -2464,6 +2784,7 @@ namespace RevitViewPlacer
             // 4.1. Поперечные ригели (в сечении у колонн): отмечаем уникальные типы и отдельные ярусы
             foreach (ProjectedStructuralItem b in crossBeams)
             {
+                if (beamMarksAdded >= maxBeamMarksPerSection && markedBeamTypes.Contains(b.Mark)) continue;
                 bool alreadySameOnTier = placedBeamMarks.Any(p =>
                     p.Mark.Equals(b.Mark, StringComparison.OrdinalIgnoreCase) &&
                     Math.Abs(p.V - b.VMid) < MmToFeet(400.0));
@@ -2500,6 +2821,7 @@ namespace RevitViewPlacer
 
             foreach (ProjectedStructuralItem col in visibleCols.OrderBy(c => c.UMid).ThenBy(c => c.VMid))
             {
+                if (colMarksAdded >= maxColMarksPerSection && markedColTypes.Contains(col.Mark)) continue;
                 bool alreadySameNear = placedColMarks.Any(p =>
                     p.Mark.Equals(col.Mark, StringComparison.OrdinalIgnoreCase) &&
                     Math.Abs(p.U - col.UMid) < minColSepU &&
@@ -2809,11 +3131,11 @@ namespace RevitViewPlacer
 
                 // 1. Точка на теле элемента (Ø1,2 мм на листе — 2 полуокружности + внутренняя точка, ГОСТ Р 21.101 п. 5.5.2)
                 double rOuter = 0.60 * scaleFt;
-                if (rOuter > shortTol * 1.5)
+                if (rOuter > shortTol * 2.5)
                 {
                     foreach (double r in new[] { rOuter, rOuter * 0.45 })
                     {
-                        if (r <= shortTol * 1.3) continue;
+                        if (r <= shortTol * 2.2) continue;
                         try
                         {
                             Arc a1 = Arc.Create(dotPt, r, 0.0, Math.PI, rightDir, upDir);
@@ -2992,7 +3314,7 @@ namespace RevitViewPlacer
             foreach (ViewSection sec in sections)
             {
                 TrySetCoarserScaleThreshold(sec, settings.HideSectionAtScaleCoarserThan);
-                SynchronizeSectionNumberMetadata(sec);
+                SynchronizeSectionNumberMetadata(doc, sec);
             }
 
             return updatedPlans;
@@ -3011,7 +3333,7 @@ namespace RevitViewPlacer
             catch { }
         }
 
-        private static void SynchronizeSectionNumberMetadata(ViewSection sec)
+        private static void SynchronizeSectionNumberMetadata(Document doc, ViewSection sec)
         {
             try
             {
@@ -3021,12 +3343,43 @@ namespace RevitViewPlacer
                     ? m.Groups[1].Value
                     : (Regex.IsMatch(name, @"2|поперечн", RegexOptions.IgnoreCase) ? "2" : "1");
 
-                string gostTitle = SheetLayoutEngine.FormatGostViewTitle(sec.Document, sec, scale: 0);
+                string gostTitle = SheetLayoutEngine.FormatGostViewTitle(doc, sec, scale: 0);
 
-                Parameter? detParam = sec.get_Parameter(BuiltInParameter.VIEWPORT_DETAIL_NUMBER);
-                if (detParam is { IsReadOnly: false })
+                // Меняем номер детали на разрезе только если на том же листе нет другого видового экрана с таким же номером
+                // (иначе Revit выдаёт отложенную ошибку «Detail Number is already in use» на Commit!)
+                bool detailNumberConflict = false;
+                try
                 {
-                    detParam.Set(detNum);
+                    Viewport? myVp = new FilteredElementCollector(doc)
+                        .OfClass(typeof(Viewport))
+                        .Cast<Viewport>()
+                        .FirstOrDefault(v => v.ViewId == sec.Id);
+                    if (myVp != null && doc.GetElement(myVp.SheetId) is ViewSheet sh)
+                    {
+                        foreach (ElementId otherVpId in sh.GetAllViewports())
+                        {
+                            if (otherVpId == myVp.Id) continue;
+                            if (doc.GetElement(otherVpId) is Viewport otherVp)
+                            {
+                                string otherNum = otherVp.get_Parameter(BuiltInParameter.VIEWPORT_DETAIL_NUMBER)?.AsString() ?? string.Empty;
+                                if (otherNum.Equals(detNum, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    detailNumberConflict = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { }
+
+                if (!detailNumberConflict)
+                {
+                    Parameter? detParam = sec.get_Parameter(BuiltInParameter.VIEWPORT_DETAIL_NUMBER);
+                    if (detParam is { IsReadOnly: false })
+                    {
+                        detParam.Set(detNum);
+                    }
                 }
 
                 Parameter? titleParam = sec.get_Parameter(BuiltInParameter.VIEW_DESCRIPTION);
@@ -3483,7 +3836,8 @@ namespace RevitViewPlacer
             ViewSection sec,
             BuiltInCategory category,
             List<(double Z, Reference Ref)> targetList,
-            double? minZFilter = null)
+            double? minZFilter = null,
+            double? mergeTolFt = null)
         {
             Options opt = new Options
             {
@@ -3492,7 +3846,7 @@ namespace RevitViewPlacer
                 IncludeNonVisibleObjects = false
             };
 
-            double mergeTol = MmToFeet(45.0);
+            double mergeTol = mergeTolFt ?? MmToFeet(45.0);
 
             foreach (Element el in new FilteredElementCollector(doc, sec.Id)
                 .OfCategory(category)
@@ -3537,9 +3891,13 @@ namespace RevitViewPlacer
                     foreach (Face face in solid.Faces)
                     {
                         if (face is not PlanarFace pf) continue;
+                        if (pf.Reference == null || pf.Area < 0.25) continue;
+
                         XYZ normal = transform.OfVector(pf.FaceNormal).Normalize();
-                        bool dirMatch = findTopFace ? (normal.Z > 0.92) : (normal.Z < -0.92);
-                        if (!dirMatch || pf.Reference == null) continue;
+                        // СТРОГО горизонтальная грань (> 0.9995, допуск < 1.8°), чтобы исключить наклонные пандусы/кровли,
+                        // которые ломают вертикальный NewDimension с ошибкой непараллельных ссылок!
+                        bool dirMatch = findTopFace ? (normal.Z > 0.9995) : (normal.Z < -0.9995);
+                        if (!dirMatch) continue;
 
                         BoundingBoxUV uvBox = pf.GetBoundingBox();
                         UV midUv = (uvBox.Min + uvBox.Max) * 0.5;
@@ -3555,10 +3913,12 @@ namespace RevitViewPlacer
                 }
                 else if (obj is GeometryInstance gi)
                 {
-                    GeometryElement? symGeom = gi.GetSymbolGeometry();
-                    if (symGeom != null)
+                    // Используем GetInstanceGeometry() (мировые ссылки экземпляра), НИКОГДА не GetSymbolGeometry()
+                    // (символьные ссылки вызывают отложенную ошибку «An internal error has occurred» в NewDimension!)
+                    GeometryElement? instGeom = gi.GetInstanceGeometry();
+                    if (instGeom != null)
                     {
-                        ScanGeometryForHorizontalFace(symGeom, transform.Multiply(gi.Transform), findTopFace, ref bestZ, ref bestRef, ref bestPt);
+                        ScanGeometryForHorizontalFace(instGeom, Transform.Identity, findTopFace, ref bestZ, ref bestRef, ref bestPt);
                     }
                 }
             }
@@ -3592,8 +3952,12 @@ namespace RevitViewPlacer
                 TagSectionElement(mainLine, SectionGostTagPrefix + "GROUND");
                 if (wideStyle != null) try { mainLine.LineStyle = wideStyle; } catch { }
 
-                double step = 3.5 * scaleFt;
+                // Ограничиваем число штрихов грунта (<= 160), чтобы на очень широких зданиях не плодить тысячи DetailCurve
+                double totalSpan = Math.Max(0.1, uEnd - uStart);
+                double step = Math.Max(3.5 * scaleFt, totalSpan / 160.0);
                 double d = 3.2 * scaleFt * 0.7071;
+                if (d < doc.Application.ShortCurveTolerance * 2.0) return;
+
                 for (double u = uStart; u <= uEnd; u += step)
                 {
                     XYZ h0 = origin + (u * rightDir) + (vGround * upDir);

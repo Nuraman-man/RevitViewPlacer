@@ -18,6 +18,7 @@ namespace RevitViewPlacer
     /// </summary>
     public sealed class ColumnBeamsWindow : Window
     {
+        private readonly Document _doc;
         private readonly List<BeamTypeOption> _beamTypes;
         private readonly ColumnBeamsSettings _settings;
         private readonly int _selectedStructCols;
@@ -43,6 +44,8 @@ namespace RevitViewPlacer
         private readonly TextBox _commentBox;
 
         public bool IsConfirmed { get; private set; }
+        public bool IsDeleteAllRequested { get; private set; }
+        public bool DeleteOnlyPluginBeams { get; private set; }
         public ElementId SelectedBeamSymbolId { get; private set; } = ElementId.InvalidElementId;
         public ColumnBeamsSettings ResultSettings => _settings;
 
@@ -54,12 +57,14 @@ namespace RevitViewPlacer
         }
 
         public ColumnBeamsWindow(
+            Document doc,
             List<BeamTypeOption> beamTypes,
             ColumnBeamsSettings settings,
             int selectedStructColumnsCount,
             int selectedArchColumnsCount,
             string? activeViewName)
         {
+            _doc = doc;
             _beamTypes = beamTypes;
             _settings = settings;
             _selectedStructCols = selectedStructColumnsCount;
@@ -327,6 +332,17 @@ namespace RevitViewPlacer
             root.Children.Add(geomCard);
 
             // 5. Нижняя панель кнопок
+            WpfGrid buttonsRow = new WpfGrid();
+            buttonsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            buttonsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            buttonsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            Button deleteAllBtn = CreateDangerButton("🗑 Удалить все ригели");
+            deleteAllBtn.ToolTip = "Удаляет все ригели/балки (Каркас несущий) из проекта (можно отменить через Ctrl+Z)";
+            deleteAllBtn.Click += OnDeleteAllBeamsClick;
+            WpfGrid.SetColumn(deleteAllBtn, 0);
+            buttonsRow.Children.Add(deleteAllBtn);
+
             StackPanel buttonsPanel = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
@@ -348,8 +364,11 @@ namespace RevitViewPlacer
 
             buttonsPanel.Children.Add(cancelBtn);
             buttonsPanel.Children.Add(okBtn);
-            WpfGrid.SetRow(buttonsPanel, 4);
-            root.Children.Add(buttonsPanel);
+            WpfGrid.SetColumn(buttonsPanel, 2);
+            buttonsRow.Children.Add(buttonsPanel);
+
+            WpfGrid.SetRow(buttonsRow, 4);
+            root.Children.Add(buttonsRow);
 
             Content = root;
 
@@ -423,6 +442,57 @@ namespace RevitViewPlacer
         private void UpdateOffsetBoxState()
         {
             _offsetMmBox.IsEnabled = _elevOffsetRadio.IsChecked == true;
+        }
+
+        private void OnDeleteAllBeamsClick(object sender, RoutedEventArgs e)
+        {
+            string comment = (_commentBox.Text ?? string.Empty).Trim();
+            (int total, int pluginCount, int otherCount) = ColumnBeamsEngine.CountDeletableBeams(_doc, comment);
+            if (total == 0)
+            {
+                MessageBox.Show(
+                    this,
+                    "В проекте не найдено ригелей / балок (Каркас несущий) для удаления.",
+                    "Удаление ригелей",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+                return;
+            }
+
+            if (pluginCount > 0 && otherCount > 0)
+            {
+                MessageBoxResult res = MessageBox.Show(
+                    this,
+                    $"Найдено ригелей / балок в проекте: {total} шт.\n" +
+                    $"• Создано плагином: {pluginCount} шт.\n" +
+                    $"• Остальные балки (ручные): {otherCount} шт.\n\n" +
+                    $"Нажмите «Да» — удалить ВСЕ ригели и балки ({total} шт.)\n" +
+                    $"Нажмите «Нет» — удалить только созданные плагином ({pluginCount} шт.)\n" +
+                    $"Нажмите «Отмена» — ничего не удалять.",
+                    "Удалить все ригели?",
+                    MessageBoxButton.YesNoCancel,
+                    MessageBoxImage.Warning);
+
+                if (res == MessageBoxResult.Cancel) return;
+                DeleteOnlyPluginBeams = (res == MessageBoxResult.No);
+            }
+            else
+            {
+                MessageBoxResult res = MessageBox.Show(
+                    this,
+                    $"Удалить все ригели / балки в проекте ({total} шт.)?\nДействие можно отменить в Revit (Ctrl+Z).",
+                    "Удалить все ригели?",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning);
+
+                if (res != MessageBoxResult.Yes) return;
+                DeleteOnlyPluginBeams = false;
+            }
+
+            _settings.BeamComment = string.IsNullOrWhiteSpace(comment) ? "Ригель (авто)" : comment;
+            IsDeleteAllRequested = true;
+            IsConfirmed = false;
+            Close();
         }
 
         private void OnConfirmClick(object sender, RoutedEventArgs e)
@@ -534,6 +604,22 @@ namespace RevitViewPlacer
                 Padding = new Thickness(6, 4, 6, 4),
                 BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(203, 213, 225)),
                 Margin = new Thickness(0, 2, 0, 0)
+            };
+        }
+
+        private static Button CreateDangerButton(string text)
+        {
+            return new Button
+            {
+                Content = text,
+                Padding = new Thickness(14, 6, 14, 6),
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(254, 242, 242)),
+                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(185, 28, 28)),
+                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(248, 113, 113)),
+                BorderThickness = new Thickness(1),
+                Cursor = System.Windows.Input.Cursors.Hand
             };
         }
 

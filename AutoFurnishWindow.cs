@@ -229,6 +229,8 @@ namespace RevitViewPlacer
         private bool _isUpdatingRows;
 
         public bool IsConfirmed { get; private set; }
+        public bool IsDeleteAllRequested { get; private set; }
+        public bool DeleteOnlyPluginFurniture { get; private set; }
         public List<RoomFurnishPlanItem> ResultPlanItems { get; private set; } = [];
         public HashSet<ElementId> SelectedLevelIds { get; private set; } = [];
         public List<string> SelectedLevelNames { get; private set; } = [];
@@ -822,9 +824,16 @@ namespace RevitViewPlacer
             bottomBar.Children.Add(bottomChecks);
 
             StackPanel actionBtns = new StackPanel { Orientation = Orientation.Horizontal };
+
+            Button deleteAllBtn = CreateDangerButton("🗑 Удалить всю мебель");
+            deleteAllBtn.Height = 36;
+            deleteAllBtn.ToolTip = "Удаляет всю расставленную мебель и сантехнику из проекта (можно отменить через Ctrl+Z)";
+            deleteAllBtn.Click += OnDeleteAllFurnitureClick;
+
             Button cancelBtn = CreateActionButton("Отмена", false);
-            cancelBtn.Width = 105;
+            cancelBtn.Width = 100;
             cancelBtn.Height = 36;
+            cancelBtn.Margin = new Thickness(10, 0, 0, 0);
             cancelBtn.Click += (_, _) =>
             {
                 IsConfirmed = false;
@@ -832,11 +841,12 @@ namespace RevitViewPlacer
             };
 
             Button runBtn = CreateActionButton("Расставить мебель по названиям", true);
-            runBtn.Width = 235;
+            runBtn.Width = 230;
             runBtn.Height = 36;
             runBtn.Margin = new Thickness(10, 0, 0, 0);
             runBtn.Click += OnRunClick;
 
+            actionBtns.Children.Add(deleteAllBtn);
             actionBtns.Children.Add(cancelBtn);
             actionBtns.Children.Add(runBtn);
             WpfGrid.SetColumn(actionBtns, 1);
@@ -1370,6 +1380,55 @@ namespace RevitViewPlacer
             RebuildRoomPlan();
         }
 
+        private void OnDeleteAllFurnitureClick(object sender, RoutedEventArgs e)
+        {
+            (int total, int pluginCount, int otherCount) = AutoFurnishEngine.CountDeletableFurniture(_doc);
+            if (total == 0)
+            {
+                MessageBox.Show(
+                    this,
+                    "В проекте не найдено мебели, сантехники или шкафов для удаления.",
+                    "Удаление мебели",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+                return;
+            }
+
+            if (pluginCount > 0 && otherCount > 0)
+            {
+                MessageBoxResult res = MessageBox.Show(
+                    this,
+                    $"Найдено элементов мебели и сантехники в проекте: {total} шт.\n" +
+                    $"• Расставлено плагином: {pluginCount} шт.\n" +
+                    $"• Остальная мебель/сантехника: {otherCount} шт.\n\n" +
+                    $"Нажмите «Да» — удалить ВСЮ мебель ({total} шт.)\n" +
+                    $"Нажмите «Нет» — удалить только мебель плагина ({pluginCount} шт.)\n" +
+                    $"Нажмите «Отмена» — ничего не удалять.",
+                    "Удалить всю мебель?",
+                    MessageBoxButton.YesNoCancel,
+                    MessageBoxImage.Warning);
+
+                if (res == MessageBoxResult.Cancel) return;
+                DeleteOnlyPluginFurniture = (res == MessageBoxResult.No);
+            }
+            else
+            {
+                MessageBoxResult res = MessageBox.Show(
+                    this,
+                    $"Удалить всю мебель и сантехнику в проекте ({total} шт.)?\nДействие можно отменить в Revit (Ctrl+Z).",
+                    "Удалить всю мебель?",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning);
+
+                if (res != MessageBoxResult.Yes) return;
+                DeleteOnlyPluginFurniture = false;
+            }
+
+            IsDeleteAllRequested = true;
+            IsConfirmed = false;
+            Close();
+        }
+
         private void OnRunClick(object sender, RoutedEventArgs e)
         {
             List<FloorFilterEntry> activeLevels = _availableLevels
@@ -1436,6 +1495,22 @@ namespace RevitViewPlacer
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(8),
                 Padding = new Thickness(12)
+            };
+        }
+
+        private static Button CreateDangerButton(string text)
+        {
+            return new Button
+            {
+                Content = text,
+                Padding = new Thickness(14, 5, 14, 5),
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(254, 242, 242)),
+                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(185, 28, 28)),
+                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(248, 113, 113)),
+                BorderThickness = new Thickness(1),
+                Cursor = System.Windows.Input.Cursors.Hand
             };
         }
 
