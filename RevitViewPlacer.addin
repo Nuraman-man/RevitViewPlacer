@@ -48,4 +48,54 @@
     <VendorId>RevitViewPlacer</VendorId>
     <VendorDescription>RevitViewPlacer</VendorDescription>
   </AddIn>
+  <AddIn Type="Command">
+    <Name>Ригели по колоннам</Name>
+    <Assembly>RevitViewPlacer\RevitViewPlacer.dll</Assembly>
+    <AddInId>6C2E8F14-9B31-4A7D-8E52-3F19A0C4D728</AddInId>
+    <FullClassName>RevitViewPlacer.ColumnBeamsCommand</FullClassName>
+    <Text>Ригели по колоннам</Text>
+    <Description>Автоматический поиск колонн и расстановка ортогональных ригелей выбранного типа с соединением геометрии.</Description>
+    <VendorId>RevitViewPlacer</VendorId>
+    <VendorDescription>RevitViewPlacer</VendorDescription>
+  </AddIn>
+  <AddIn Type="Command">
+    <Name>Разрезы ГОСТ 21.501</Name>
+    <Assembly>RevitViewPlacer\RevitViewPlacer.dll</Assembly>
+    <AddInId>4E7A2D91-8C15-4F3B-A640-9B28E1C5D307</AddInId>
+    <FullClassName>RevitViewPlacer.FormatSectionsCommand</FullClassName>
+    <Text>Оформление разрезов (ГОСТ 21.501)</Text>
+    <Description>Полное оформление разрезов по ГОСТ 21.501: шаблон, штриховки материалов, оси, разведение близких уровней, размеры, марки помещений, выноски составов и привязка к планам.</Description>
+    <VendorId>RevitViewPlacer</VendorId>
+    <VendorDescription>RevitViewPlacer</VendorDescription>
+  </AddIn>
+  <AddIn Type="Command">
+    <Name>Фундаменты по колоннам</Name>
+    <Assembly>RevitViewPlacer\RevitViewPlacer.dll</Assembly>
+    <AddInId>2B9D5A73-6E41-4F8C-B129-7D04E8A3F615</AddInId>
+    <FullClassName>RevitViewPlacer.ColumnFoundationsCommand</FullClassName>
+    <Text>Фундаменты по колоннам</Text>
+    <Description>Автоматическое создание столбчатых (ФМ-1, ФМ-2...), ленточных и плитных фундаментов под колоннами.</Description>
+    <VendorId>RevitViewPlacer</VendorId>
+    <VendorDescription>RevitViewPlacer</VendorDescription>
+  </AddIn>
+  <AddIn Type="Command">
+    <Name>Стандарты ГОСТ (Аннотации)</Name>
+    <Assembly>RevitViewPlacer\RevitViewPlacer.dll</Assembly>
+    <AddInId>8F4C1E29-7A53-4B18-9D62-5E103A7C9F44</AddInId>
+    <FullClassName>RevitViewPlacer.ReplaceAmericanAnnotationsCommand</FullClassName>
+    <Text>Стандарты ГОСТ (Аннотации)</Text>
+    <Description>Загружает встроенную библиотеку российских аннотаций (184 .rfa) и заменяет американские стандарты на ГОСТ.</Description>
+    <VendorId>RevitViewPlacer</VendorId>
+    <VendorDescription>RevitViewPlacer</VendorDescription>
+  </AddIn>
+  <AddIn Type="Command">
+    <Name>Фасады ГОСТ 21.501</Name>
+    <Assembly>RevitViewPlacer\RevitViewPlacer.dll</Assembly>
+    <AddInId>5D9E3A17-4C62-4F8B-A130-8C24E7B6D591</AddInId>
+    <FullClassName>RevitViewPlacer.FacadesCommand</FullClassName>
+    <Text>Фасады (ГОСТ 21.501 + Листы А3)</Text>
+    <Description>Создаёт и оформляет 4 фасада по ГОСТ 21.501 (оси, отметки, проёмы ОК-1/Д-2, RAL-выноски, ведомость отделки) и размещает их на листах А3.</Description>
+    <VendorId>RevitViewPlacer</VendorId>
+    <VendorDescription>RevitViewPlacer</VendorDescription>
+  </AddIn>
 </RevitAddIns>

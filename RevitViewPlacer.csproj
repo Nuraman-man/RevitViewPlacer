@@ -40,13 +40,19 @@
     </PropertyGroup>
     <ItemGroup>
       <OutputDlls Include="$(TargetDir)*.dll" />
+      <CatalogFiles Include="$(ProjectDir)Catalogs\*.rvt" />
+      <AnnotationFiles Include="$(ProjectDir)Annotations\**\*.rfa" />
     </ItemGroup>
     <MakeDir Directories="$(RevitAddinsDir)\RevitViewPlacer" />
+    <MakeDir Directories="$(RevitAddinsDir)\RevitViewPlacer\Catalogs" />
+    <MakeDir Directories="$(RevitAddinsDir)\RevitViewPlacer\Annotations" />
     <Copy SourceFiles="$(ProjectDir)RevitViewPlacer.addin" DestinationFolder="$(RevitAddinsDir)" SkipUnchangedFiles="false" ContinueOnError="true" />
     <Copy SourceFiles="$(ProjectDir)Лист (Форма3).rfa" DestinationFolder="$(RevitAddinsDir)\RevitViewPlacer" SkipUnchangedFiles="false" ContinueOnError="true" />
     <Copy SourceFiles="$(ProjectDir)Лист_(Форма3)без_надписи.rfa" DestinationFolder="$(RevitAddinsDir)\RevitViewPlacer" SkipUnchangedFiles="false" ContinueOnError="true" />
     <Copy SourceFiles="$(ProjectDir)ADSK_Марка_Помещение_ДваЗначения.rfa" DestinationFolder="$(RevitAddinsDir)\RevitViewPlacer" SkipUnchangedFiles="false" ContinueOnError="true" />
     <Copy SourceFiles="$(ProjectDir)DwgToBimGenerator.py" DestinationFolder="$(RevitAddinsDir)\RevitViewPlacer" SkipUnchangedFiles="false" ContinueOnError="true" />
+    <Copy SourceFiles="@(CatalogFiles)" DestinationFolder="$(RevitAddinsDir)\RevitViewPlacer\Catalogs" SkipUnchangedFiles="true" ContinueOnError="true" />
+    <Copy SourceFiles="@(AnnotationFiles)" DestinationFiles="@(AnnotationFiles->'$(RevitAddinsDir)\RevitViewPlacer\Annotations\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" ContinueOnError="true" />
     <Copy SourceFiles="@(OutputDlls)" DestinationFolder="$(RevitAddinsDir)\RevitViewPlacer" SkipUnchangedFiles="false" ContinueOnError="true" />
   </Target>
 

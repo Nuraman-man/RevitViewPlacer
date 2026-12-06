@@ -44,6 +44,7 @@ namespace RevitViewPlacer
 
         public const string GostLineSubcategoryName = "АР_ГОСТ_Линии";
         public const string GostGroundSubcategoryName = "АР_ГОСТ_Линии_Широкие";
+        public const string GostAxisSubcategoryName = "АР_ГОСТ_Оси";
 
         private static readonly Guid GostStorageGuid = new Guid("4A7E004B-3D40-410E-9218-E16DF77579F2");
         private static Schema? _gostSchema;
@@ -110,6 +111,15 @@ namespace RevitViewPlacer
             // 3. Вычисляем габариты здания, если не переданы
             BoundingBoxXYZ? bbox = buildingWorldBox ?? SheetLayoutEngine.ComputeBuildingWorldBoundingBox(doc);
             if (bbox == null) return;
+
+            // Для архитектурных разрезов используем полноценный движок ГОСТ 21.501
+            // (шаблон «АР Разрез ЭП», штриховки материалов, нативные оси/уровни с разведением, размеры, RoomTag, многослойные составы)
+            if (view is ViewSection secForGost && view.ViewType == ViewType.Section)
+            {
+                GostGridManager.RenumberExistingGridsByGost(doc, bbox);
+                SectionGostEngine.FormatSingleSectionInExistingTransaction(doc, secForGost, bbox);
+                return;
+            }
 
             // Приводим маркировку существующих осей к ГОСТ (1, 2, 3... слева направо, А, Б, В... снизу вверх),
             // скрываем лишние/неиспользуемые оси на виде и оформляем кружки и размерные цепочки осей
@@ -211,42 +221,46 @@ namespace RevitViewPlacer
                 catch { }
             }
 
-            // На фасадах и разрезах полностью скрываем оси и размеры (по ГОСТ оформлению по требованию пользователя)
+            // На фасадах и разрезах скрываем родные оси, размеры, уровни (чтобы синие кружки Revit не налезали на наши ГОСТ-отметки!)
+            // и маркеры других разрезов (чтобы синие линии разрезов не перечёркивали чертёж)
             if (view.ViewType is ViewType.Elevation or ViewType.Section)
             {
-                try
-                {
-                    ElementId gridCatId = new ElementId(BuiltInCategory.OST_Grids);
-                    if (view.CanCategoryBeHidden(gridCatId))
-                    {
-                        view.SetCategoryHidden(gridCatId, true);
-                    }
-                }
-                catch { }
+                BuiltInCategory[] sectionElevHideCats =
+                [
+                    BuiltInCategory.OST_Grids,
+                    BuiltInCategory.OST_Dimensions,
+                    BuiltInCategory.OST_Levels,
+                    BuiltInCategory.OST_Sections
+                ];
 
-                try
+                foreach (BuiltInCategory cat in sectionElevHideCats)
                 {
-                    ElementId dimCatId = new ElementId(BuiltInCategory.OST_Dimensions);
-                    if (view.CanCategoryBeHidden(dimCatId))
+                    try
                     {
-                        view.SetCategoryHidden(dimCatId, true);
+                        ElementId catId = new ElementId(cat);
+                        if (view.CanCategoryBeHidden(catId))
+                        {
+                            view.SetCategoryHidden(catId, true);
+                        }
                     }
+                    catch { }
                 }
-                catch { }
             }
 
-            // На фасадах скрываем маркеры чужих разрезов, чтобы не пересекали фасад
-            if (view.ViewType == ViewType.Elevation)
+            // На разрезах дополнительно скрываем маркеры фасадов и настраиваем выразительный контур и заливку сечения
+            if (view.ViewType == ViewType.Section)
             {
                 try
                 {
-                    ElementId secCatId = new ElementId(BuiltInCategory.OST_Sections);
-                    if (view.CanCategoryBeHidden(secCatId))
+                    ElementId elevCatId = new ElementId(BuiltInCategory.OST_Elev);
+                    if (view.CanCategoryBeHidden(elevCatId))
                     {
-                        view.SetCategoryHidden(secCatId, true);
+                        view.SetCategoryHidden(elevCatId, true);
                     }
                 }
                 catch { }
+
+                ApplySectionCutGraphicOverrides(doc, view);
             }
 
             // Скрываем перекрытия благоустройства генплана
@@ -321,19 +335,160 @@ namespace RevitViewPlacer
                 }
                 else
                 {
-                    // Для разрезов: глубина секущего диапазона не менее 50 метров
+                    // Для разрезов: включаем дальнее отсечение и сохраняем нормальную глубину (исправляем только < 1.5 м!)
+                    Parameter? farClipActive = viewSection.get_Parameter(BuiltInParameter.VIEWER_BOUND_ACTIVE_FAR);
+                    if (farClipActive is { IsReadOnly: false } && farClipActive.AsInteger() == 0)
+                    {
+                        farClipActive.Set(1); // Подрезка без линии
+                    }
+
                     Parameter? farClipOffset = viewSection.get_Parameter(BuiltInParameter.VIEWER_BOUND_OFFSET_FAR);
                     if (farClipOffset is { IsReadOnly: false })
                     {
                         double curVal = farClipOffset.AsDouble();
-                        if (curVal < 15000.0 * MmToFeet)
+                        if (curVal < 1500.0 * MmToFeet)
                         {
-                            farClipOffset.Set(50000.0 * MmToFeet); // 50 метров
+                            farClipOffset.Set(15000.0 * MmToFeet); // 15 метров по умолчанию, если было сплющено
                         }
                     }
                 }
             }
             catch { }
+        }
+
+        /// <summary>
+        /// Настраивает выразительную СПДС-графику разреза по ГОСТ 2.303 / ГОСТ 21.501:
+        /// жирные линии контура сечения для несущих конструкций, тонкие линии дальнего плана,
+        /// и полутона (Halftone) для мебели/оборудования на заднем плане.
+        /// </summary>
+        private static void ApplySectionCutGraphicOverrides(Document doc, View sectionView)
+        {
+            try
+            {
+                BuiltInCategory[] structuralCutCats =
+                [
+                    BuiltInCategory.OST_Walls,
+                    BuiltInCategory.OST_Floors,
+                    BuiltInCategory.OST_Roofs,
+                    BuiltInCategory.OST_StructuralFraming,
+                    BuiltInCategory.OST_StructuralColumns,
+                    BuiltInCategory.OST_StructuralFoundation,
+                    BuiltInCategory.OST_Stairs,
+                    BuiltInCategory.OST_Columns,
+                    BuiltInCategory.OST_Ceilings
+                ];
+
+                OverrideGraphicSettings cutOgs = new OverrideGraphicSettings();
+                cutOgs.SetCutLineWeight(4);
+                cutOgs.SetProjectionLineWeight(1);
+
+                // Находим сплошную заливку (SolidFill), чтобы разрезанные плиты, стены и кровля
+                // чётко выделялись тёмно-графитовым сечением на фоне белого дальнего плана
+                FillPatternElement? solidFill = new FilteredElementCollector(doc)
+                    .OfClass(typeof(FillPatternElement))
+                    .Cast<FillPatternElement>()
+                    .FirstOrDefault(fp =>
+                    {
+                        try { return fp.GetFillPattern().IsSolidFill; }
+                        catch { return false; }
+                    });
+
+                if (solidFill != null)
+                {
+                    try
+                    {
+                        cutOgs.SetCutForegroundPatternId(solidFill.Id);
+                        cutOgs.SetCutForegroundPatternColor(new Color(78, 84, 94));
+                        cutOgs.SetCutForegroundPatternVisible(true);
+                    }
+                    catch { }
+                }
+
+                foreach (BuiltInCategory cat in structuralCutCats)
+                {
+                    try
+                    {
+                        ElementId catId = new ElementId(cat);
+                        if (sectionView.IsCategoryOverridable(catId))
+                        {
+                            sectionView.SetCategoryOverrides(catId, cutOgs);
+                        }
+                    }
+                    catch { }
+                }
+
+                BuiltInCategory[] backgroundHalftoneCats =
+                [
+                    BuiltInCategory.OST_Furniture,
+                    BuiltInCategory.OST_FurnitureSystems,
+                    BuiltInCategory.OST_PlumbingFixtures,
+                    BuiltInCategory.OST_SpecialityEquipment,
+                    BuiltInCategory.OST_Casework
+                ];
+
+                OverrideGraphicSettings halftoneOgs = new OverrideGraphicSettings();
+                halftoneOgs.SetHalftone(true);
+                halftoneOgs.SetProjectionLineWeight(1);
+
+                foreach (BuiltInCategory cat in backgroundHalftoneCats)
+                {
+                    try
+                    {
+                        ElementId catId = new ElementId(cat);
+                        if (sectionView.IsCategoryOverridable(catId))
+                        {
+                            sectionView.SetCategoryOverrides(catId, halftoneOgs);
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        private static GraphicsStyle? GetOrCreateGostAxisLineStyle(Document doc)
+        {
+            try
+            {
+                Category linesCat = doc.Settings.Categories.get_Item(BuiltInCategory.OST_Lines);
+                Category? axisCat = null;
+                foreach (Category subCat in linesCat.SubCategories)
+                {
+                    if (subCat.Name.Equals(GostAxisSubcategoryName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        axisCat = subCat;
+                        break;
+                    }
+                }
+
+                if (axisCat == null)
+                {
+                    axisCat = doc.Settings.Categories.NewSubcategory(linesCat, GostAxisSubcategoryName);
+                    axisCat.LineColor = new Color(115, 115, 115);
+                    axisCat.SetLineWeight(1, GraphicsStyleType.Projection);
+
+                    LinePatternElement? dashDot = new FilteredElementCollector(doc)
+                        .OfClass(typeof(LinePatternElement))
+                        .Cast<LinePatternElement>()
+                        .FirstOrDefault(lp =>
+                            lp.Name.Contains("Штрихпунктир", StringComparison.OrdinalIgnoreCase) ||
+                            lp.Name.Contains("Осев", StringComparison.OrdinalIgnoreCase) ||
+                            lp.Name.Contains("Center", StringComparison.OrdinalIgnoreCase) ||
+                            lp.Name.Contains("Dash Dot", StringComparison.OrdinalIgnoreCase) ||
+                            lp.Name.Contains("Dash-Dot", StringComparison.OrdinalIgnoreCase));
+
+                    if (dashDot != null)
+                    {
+                        try { axisCat.SetLinePatternId(dashDot.Id, GraphicsStyleType.Projection); } catch { }
+                    }
+                }
+
+                return axisCat.GetGraphicsStyle(GraphicsStyleType.Projection);
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         /// <summary>
@@ -388,8 +543,8 @@ namespace RevitViewPlacer
             ElementId fontAxisId = GetOrCreateGostTextType(doc, 3.0, bold: true, "ОсьМарка");
             ElementId fontDimId = GetOrCreateGostTextType(doc, 2.3, bold: false, "ОсьРазмер");
 
-            // 3. Собираем ключевые уровни здания для высотных отметок
-            List<GostElevationItem> markItems = CollectElevationItems(doc, zBuildingMin, zBuildingMax);
+            // 3. Собираем ключевые уровни здания для высотных отметок (с масштабно-зависимой защитой от наложений!)
+            List<GostElevationItem> markItems = CollectElevationItems(doc, zBuildingMin, zBuildingMax, scaleFt);
             if (markItems.Count == 0) return;
 
             // Определяем фактическую отметку земли
@@ -403,16 +558,17 @@ namespace RevitViewPlacer
             DrawDualGostElevationMarks(doc, view, origin, rightDir, upDir, uMin, uMax, markItems, scaleFt, fontMarkId, thinStyle);
 
             // 6. Вычерчиваем используемые координационные оси проекта внизу разреза/фасада с размерной цепочкой
-            DrawGostBottomAxesAndDimensions(doc, view, origin, rightDir, upDir, uMin, uMax, groundZFt, scaleFt, fontAxisId, fontDimId, thinStyle);
+            //    (для разреза — со штрихпунктирными осями через высоту здания по ГОСТ 21.501)
+            DrawGostBottomAxesAndDimensions(doc, view, origin, rightDir, upDir, uMin, uMax, groundZFt, zBuildingMax, scaleFt, fontAxisId, fontDimId, thinStyle);
 
             // 7. Вычерчиваем высотные отметки конька кровли и трубы в верхней части чертежа
             DrawRoofRidgeAndChimneyMarks(doc, view, origin, rightDir, upDir, uMin, uMax, zBuildingMax, scaleFt, fontMarkId, thinStyle);
 
-            // 8. Специфика архитектурных разрезов: внутренние отметки, вертикальные размеры и этажерки пирогов
+            // 8. Специфика архитектурных разрезов: вертикальная цепочка высот этажей, внутренние отметки и выноска пирога кровли
             bool isSection = view.ViewType == ViewType.Section;
             if (isSection)
             {
-                DrawSectionSpecificInteriorAnnotations(doc, view, origin, rightDir, upDir, uMin, uMax, groundZFt, zBuildingMax, markItems, scaleFt, fontMarkId, fontLayerId, thinStyle);
+                DrawSectionSpecificInteriorAnnotations(doc, view, origin, rightDir, upDir, uMin, uMax, groundZFt, zBuildingMax, markItems, scaleFt, fontMarkId, fontDimId, fontLayerId, thinStyle);
             }
 
             // 9. Корректируем границы CropBox вида, чтобы все элементы поместились без обрезки
@@ -487,6 +643,7 @@ namespace RevitViewPlacer
             double uMin,
             double uMax,
             double groundZFt,
+            double zBuildingMax,
             double scaleFt,
             ElementId fontAxisId,
             ElementId fontDimId,
@@ -495,6 +652,9 @@ namespace RevitViewPlacer
             try
             {
                 double vGround = groundZFt - origin.Z;
+                double vRoof = zBuildingMax - origin.Z;
+                bool isSection = view.ViewType == ViewType.Section;
+                GraphicsStyle? axisStyle = isSection ? (GetOrCreateGostAxisLineStyle(doc) ?? thinStyle) : thinStyle;
 
                 // Положение первой размерной цепочки (шаг осей): 10 мм ниже линии земли
                 double vDimStep = vGround - (10.0 * scaleFt);
@@ -514,15 +674,17 @@ namespace RevitViewPlacer
                 {
                     double u = g.U;
 
-                    // Вертикальная линия оси: от земли до верха кружка
-                    XYZ pTop = origin + (u * rightDir) + ((vGround - (3.5 * scaleFt)) * upDir);
+                    // Для разреза проводим тонкую штрихпунктирную ось через высоту здания по ГОСТ 21.501,
+                    // а для фасада — аккуратную выносную под землёй
+                    double vAxisTop = isSection ? (vRoof + (5.0 * scaleFt)) : (vGround - (3.5 * scaleFt));
+                    XYZ pTop = origin + (u * rightDir) + (vAxisTop * upDir);
                     XYZ pBot = origin + (u * rightDir) + ((vBubbles + radius) * upDir);
 
                     if (pTop.DistanceTo(pBot) > 0.005)
                     {
                         DetailCurve axisLine = doc.Create.NewDetailCurve(view, Line.CreateBound(pTop, pBot));
                         TagGostElement(axisLine, GostAnnotationComment);
-                        if (thinStyle != null) try { axisLine.LineStyle = thinStyle; } catch { }
+                        if (axisStyle != null) try { axisLine.LineStyle = axisStyle; } catch { }
                     }
 
                     // Кружок оси Ø8 мм
@@ -640,7 +802,8 @@ namespace RevitViewPlacer
         {
             double d = 2.2 * scaleFt;          // подъем полочки и полуширина стрелки
             double shelfLen = 14.0 * scaleFt;  // длина полочки
-            double offsetFromWall = 16.0 * scaleFt;
+            // Для разрезов оставляем место между зданием и отметками под вертикальные цепочки высот этажей (24 мм)
+            double offsetFromWall = (view.ViewType == ViewType.Section ? 24.0 : 16.0) * scaleFt;
 
             // 1. Отметки СЛЕВА от здания (строго в одну вертикальную строчку)
             double uLeftTip = uMin - offsetFromWall;
@@ -863,7 +1026,10 @@ namespace RevitViewPlacer
         }
 
         /// <summary>
-        /// Специфика архитектурных разрезов: внутренние отметки перекрытий и выноски многослойных конструкций.
+        /// Специфика архитектурных разрезов по ГОСТ 21.501:
+        /// 1. Вертикальная размерная цепочка высот этажей + общая высота здания слева;
+        /// 2. Внутренние отметки уровней чистых полов на перекрытиях (±0,000, +3,300...);
+        /// 3. Выноска-«этажерка» состава кровли (реальные слои из модели или норматив СП 17.13330).
         /// </summary>
         private static void DrawSectionSpecificInteriorAnnotations(
             Document doc,
@@ -878,6 +1044,7 @@ namespace RevitViewPlacer
             List<GostElevationItem> markItems,
             double scaleFt,
             ElementId fontMarkId,
+            ElementId fontDimId,
             ElementId fontLayerId,
             GraphicsStyle? thinStyle)
         {
@@ -886,15 +1053,32 @@ namespace RevitViewPlacer
                 double d = 2.0 * scaleFt;
                 double shelfLen = 10.0 * scaleFt;
 
-                // 1. Внутренние высотные отметки на плитах перекрытий (±0.000, +3.300, -0.200)
+                // Отбираем только реальные уровни этажей / перекрытий (без подоконников, перемычек, земли и конька!)
+                List<GostElevationItem> floorLevelItems = markItems
+                    .Where(m => m.Priority >= 80 &&
+                                !m.Label.Contains("земл", StringComparison.OrdinalIgnoreCase) &&
+                                !m.Label.Contains("конек", StringComparison.OrdinalIgnoreCase) &&
+                                !m.Label.Contains("конёк", StringComparison.OrdinalIgnoreCase) &&
+                                Math.Abs(m.ElevationFt - zBuildingMax) >= 1.0)
+                    .OrderBy(m => m.ElevationFt)
+                    .ToList();
+
+                // 1. Вертикальная размерная цепочка высот этажей + общая высота здания слева по ГОСТ 21.501
+                DrawSectionVerticalHeightChain(
+                    doc, view, origin, rightDir, upDir, uMin, zBuildingMax,
+                    floorLevelItems, scaleFt, fontDimId, thinStyle);
+
+                // 2. Внутренние высотные отметки строго на плитах перекрытий (±0,000, +3,300, +6,600...)
                 double uInteriorMark = uMin + ((uMax - uMin) * 0.42);
+                double lastPlacedV = double.MinValue;
+                double minVertGap = 6.5 * scaleFt;
 
-                foreach (GostElevationItem item in markItems)
+                foreach (GostElevationItem item in floorLevelItems)
                 {
-                    // Пропускаем верх кровли (он уже оформлен коньком)
-                    if (Math.Abs(item.ElevationFt - zBuildingMax) < 1.0) continue;
-
                     double v = item.ElevationFt - origin.Z;
+                    if (v - lastPlacedV < minVertGap) continue;
+                    lastPlacedV = v;
+
                     XYZ pSlabTip = origin + (uInteriorMark * rightDir) + (v * upDir);
 
                     // Стрелка опирается острием прямо на чистый пол / перекрытие
@@ -921,7 +1105,6 @@ namespace RevitViewPlacer
                         try { shelf.LineStyle = thinStyle; } catch { }
                     }
 
-                    // Текст отметки: ±0.000 или число
                     string textVal = Math.Abs(item.ElevationFt * 0.3048) < 0.05 ? "±0,000" : item.FormattedMeters;
                     XYZ pText = origin + ((uInteriorMark + (1.5 * scaleFt)) * rightDir) + ((v + (2.2 * scaleFt) + (2.8 * scaleFt)) * upDir);
 
@@ -935,23 +1118,31 @@ namespace RevitViewPlacer
                     TagGostElement(note, GostAnnotationComment);
                 }
 
-                // 2. Выносная «этажерка» пирога инверсионной кровли (СП 17.13330 / ГОСТ 21.501)
+                // 3. Выносная «этажерка» пирога кровли (читаем реальные слои модели или норматив СП 17.13330)
                 double uRoofFlag = uMin + ((uMax - uMin) * 0.58);
                 double vRoofFlag = (zBuildingMax - origin.Z) + (3.0 * scaleFt);
                 XYZ roofLeaderStart = origin + (uRoofFlag * rightDir) + ((zBuildingMax - origin.Z) * upDir);
 
-                (string Name, string Thickness)[] roofLayers =
-                [
-                    ("Балласт — гравий мытый фр. 20–40 мм", "– 50 мм"),
-                    ("Фильтрующий слой (геотекстиль)", "– 2 мм"),
-                    ("Профилированная дренажная мембрана", "– 8 мм"),
-                    ("Экструзионный пенополистирол (XPS)", "– 150 мм"),
-                    ("Защитный слой (геотекстиль 300 г/м²)", "– 2 мм"),
-                    ("Гидроизоляционная мембрана (2 слоя)", "– 8 мм"),
-                    ("Цементно-песчаная стяжка с праймером", "– 40 мм"),
-                    ("Керамзитобетон (уклонообразующий слой)", "– 80 мм"),
-                    ("Железобетонная плита покрытия", "– 200 мм")
-                ];
+                SectionSheetBuilder.ConstructionCallout? roofCallout =
+                    SectionSheetBuilder.ExtractModelConstructionCallouts(doc).FirstOrDefault();
+
+                string roofHeader = roofCallout != null
+                    ? $"{roofCallout.Title} ({roofCallout.Code})"
+                    : "Кровля (Кр-1)";
+
+                (string Name, string Thickness)[] roofLayers = roofCallout != null && roofCallout.Layers.Count > 0
+                    ? roofCallout.Layers.Select(l => (l.Name, $"– {l.ThicknessMm:0} мм")).ToArray()
+                    : [
+                        ("Балласт — гравий мытый фр. 20–40 мм", "– 50 мм"),
+                        ("Фильтрующий слой (геотекстиль)", "– 2 мм"),
+                        ("Профилированная дренажная мембрана", "– 8 мм"),
+                        ("Экструзионный пенополистирол (XPS)", "– 150 мм"),
+                        ("Защитный слой (геотекстиль 300 г/м²)", "– 2 мм"),
+                        ("Гидроизоляционная мембрана (2 слоя)", "– 8 мм"),
+                        ("Цементно-песчаная стяжка с праймером", "– 40 мм"),
+                        ("Керамзитобетон (уклонообразующий слой)", "– 80 мм"),
+                        ("Железобетонная плита покрытия", "– 200 мм")
+                    ];
 
                 DrawGostFlagCallout(doc, view, origin, rightDir, upDir,
                     uLeft: uRoofFlag, vBottom: vRoofFlag,
@@ -961,11 +1152,143 @@ namespace RevitViewPlacer
                     fontLayerId: fontLayerId,
                     thinStyle: thinStyle,
                     arrowPointingUp: false,
-                    headerTitle: "Инверсионная кровля (Кр-1)",
+                    headerTitle: roofHeader,
                     fontHeaderId: fontMarkId);
+            }
+            catch { }
+        }
 
-                // 3. Выносная «этажерка» пирога пола временно отключена по запросу пользователя ("оставь только материалы крыши на время")
-                // (При необходимости может быть снова включена)
+        /// <summary>
+        /// Вычерчивает вертикальные размерные цепочки высот этажей и общей высоты здания слева на разрезе (ГОСТ 21.501 / 2.307).
+        /// </summary>
+        private static void DrawSectionVerticalHeightChain(
+            Document doc,
+            ViewSection view,
+            XYZ origin,
+            XYZ rightDir,
+            XYZ upDir,
+            double uMin,
+            double zBuildingMax,
+            List<GostElevationItem> floorLevels,
+            double scaleFt,
+            ElementId fontDimId,
+            GraphicsStyle? thinStyle)
+        {
+            try
+            {
+                // Собираем уникальные отметки по возрастанию: уровни этажей + верх здания
+                List<double> elevs = floorLevels.Select(f => f.ElevationFt).OrderBy(z => z).ToList();
+                if (elevs.Count == 0 || (zBuildingMax - elevs[^1]) > (500.0 * MmToFeet))
+                {
+                    elevs.Add(zBuildingMax);
+                }
+
+                // Фильтруем слишком близкие отметки (не менее 6.2 мм на листе и не менее 600 мм в модели)
+                double minDimStepFt = Math.Max(600.0 * MmToFeet, 6.2 * scaleFt);
+                List<double> cleanElevs = [];
+                foreach (double z in elevs)
+                {
+                    if (cleanElevs.Count == 0 || (z - cleanElevs[^1]) >= minDimStepFt)
+                    {
+                        cleanElevs.Add(z);
+                    }
+                }
+                if (cleanElevs.Count < 2) return;
+
+                double uStepLine = uMin - (7.5 * scaleFt);
+                double uTotalLine = uMin - (14.5 * scaleFt);
+                double extOut = 2.0 * scaleFt;
+                double tickD = 1.25 * scaleFt * 0.7071;
+
+                double vFirst = cleanElevs.First() - origin.Z;
+                double vLast = cleanElevs.Last() - origin.Z;
+                XYZ viewDir = view.ViewDirection.Normalize();
+
+                TextNoteOptions dimOpts = new TextNoteOptions
+                {
+                    TypeId = fontDimId,
+                    HorizontalAlignment = HorizontalTextAlignment.Center
+                };
+
+                void DrawRotatedDimText(double uPos, double vPos, string text)
+                {
+                    try
+                    {
+                        XYZ pt = origin + (uPos * rightDir) + (vPos * upDir);
+                        TextNote tn = TextNote.Create(doc, view.Id, pt, text, dimOpts);
+                        TagGostElement(tn, GostAnnotationComment);
+                        Line axis = Line.CreateUnbound(pt, viewDir);
+                        ElementTransformUtils.RotateElement(doc, tn.Id, axis, Math.PI * 0.5);
+                    }
+                    catch { }
+                }
+
+                // 1. Вертикальная линия поэтажных высот
+                DetailCurve stepAxis = doc.Create.NewDetailCurve(view, Line.CreateBound(
+                    origin + (uStepLine * rightDir) + ((vFirst - extOut) * upDir),
+                    origin + (uStepLine * rightDir) + ((vLast + extOut) * upDir)));
+                TagGostElement(stepAxis, GostAnnotationComment);
+                if (thinStyle != null) try { stepAxis.LineStyle = thinStyle; } catch { }
+
+                for (int i = 0; i < cleanElevs.Count; i++)
+                {
+                    double v = cleanElevs[i] - origin.Z;
+
+                    // Короткая выносная от стены до размерной линии
+                    DetailCurve witness = doc.Create.NewDetailCurve(view, Line.CreateBound(
+                        origin + ((uMin - (1.5 * scaleFt)) * rightDir) + (v * upDir),
+                        origin + ((uStepLine - extOut) * rightDir) + (v * upDir)));
+                    TagGostElement(witness, GostAnnotationComment);
+                    if (thinStyle != null) try { witness.LineStyle = thinStyle; } catch { }
+
+                    // Засечка 45°
+                    DetailCurve tick = doc.Create.NewDetailCurve(view, Line.CreateBound(
+                        origin + ((uStepLine - tickD) * rightDir) + ((v - tickD) * upDir),
+                        origin + ((uStepLine + tickD) * rightDir) + ((v + tickD) * upDir)));
+                    TagGostElement(tick, GostAnnotationComment);
+                    if (thinStyle != null) try { tick.LineStyle = thinStyle; } catch { }
+
+                    if (i < cleanElevs.Count - 1)
+                    {
+                        double vNext = cleanElevs[i + 1] - origin.Z;
+                        int stepMm = (int)Math.Round(((cleanElevs[i + 1] - cleanElevs[i]) / MmToFeet) / 10.0) * 10;
+                        if (stepMm > 0)
+                        {
+                            DrawRotatedDimText(uStepLine - (2.6 * scaleFt), (v + vNext) * 0.5, stepMm.ToString(CultureInfo.InvariantCulture));
+                        }
+                    }
+                }
+
+                // 2. Вторая линия: общий габарит высоты здания (если этажей >= 2)
+                if (cleanElevs.Count > 2)
+                {
+                    DetailCurve totAxis = doc.Create.NewDetailCurve(view, Line.CreateBound(
+                        origin + (uTotalLine * rightDir) + ((vFirst - extOut) * upDir),
+                        origin + (uTotalLine * rightDir) + ((vLast + extOut) * upDir)));
+                    TagGostElement(totAxis, GostAnnotationComment);
+                    if (thinStyle != null) try { totAxis.LineStyle = thinStyle; } catch { }
+
+                    foreach (double vEnd in new[] { vFirst, vLast })
+                    {
+                        DetailCurve wTot = doc.Create.NewDetailCurve(view, Line.CreateBound(
+                            origin + ((uStepLine - extOut) * rightDir) + (vEnd * upDir),
+                            origin + ((uTotalLine - extOut) * rightDir) + (vEnd * upDir)));
+                        TagGostElement(wTot, GostAnnotationComment);
+                        if (thinStyle != null) try { wTot.LineStyle = thinStyle; } catch { }
+
+                        DetailCurve tick = doc.Create.NewDetailCurve(view, Line.CreateBound(
+                            origin + ((uTotalLine - tickD) * rightDir) + ((vEnd - tickD) * upDir),
+                            origin + ((uTotalLine + tickD) * rightDir) + ((vEnd + tickD) * upDir)));
+                        TagGostElement(tick, GostAnnotationComment);
+                        if (thinStyle != null) try { tick.LineStyle = thinStyle; } catch { }
+                    }
+
+                    int totMm = (int)Math.Round(((cleanElevs.Last() - cleanElevs.First()) / MmToFeet) / 10.0) * 10;
+                    if (totMm > 0)
+                    {
+                        DrawRotatedDimText(uTotalLine - (2.6 * scaleFt), (vFirst + vLast) * 0.5, totMm.ToString(CultureInfo.InvariantCulture));
+                    }
+                }
             }
             catch { }
         }
@@ -1271,19 +1594,34 @@ namespace RevitViewPlacer
                 double vGround = groundZFt - origin.Z;
                 double vRoof = roofZFt - origin.Z;
 
-                // Запас слева (под строчку отметок высот: выноска 16 мм + полочка 14 мм + поля = 45 мм)
-                double leftPadFt = 45.0 * scaleFt;
+                // Запас слева: для разрезов учитываем 2 вертикальные цепочки размеров + колонку отметок (56 мм), для фасадов — 45 мм
+                double leftPadFt = (isSection ? 56.0 : 45.0) * scaleFt;
                 // Запас справа: для разрезов учитываем правый край флажка кровли (uRoofFlag + 88 мм), для фасадов — отметки 45 мм
                 double flagRightOverflowFt = (uMin + ((uMax - uMin) * 0.58) + (90.0 * scaleFt)) - uMax;
                 double rightPadFt = isSection ? Math.Max(14.0 * scaleFt, flagRightOverflowFt) : (45.0 * scaleFt);
                 // Запас снизу (под линию земли, две размерные линии и кружки осей Ø8 мм на отметке -32 мм: 45 мм)
                 double bottomPadFt = 45.0 * scaleFt;
-                // Запас сверху (под отметку конька и этажерку инверсионной кровли: 58 мм для разреза, 35 мм для фасада)
+                // Запас сверху (под отметку конька и этажерку кровли: 58 мм для разреза, 35 мм для фасада)
                 double topPadFt = (isSection ? 58.0 : 35.0) * scaleFt;
 
                 BoundingBoxXYZ curCb = view.CropBox;
-                double minZ = Math.Min(curCb.Min.Z, -1000.0 * MmToFeet);
-                double maxZ = Math.Max(curCb.Max.Z, 500000.0 * MmToFeet);
+                // КРИТИЧНО: для РАЗРЕЗА (isSection == true) секущая плоскость ВСЕГДА должна лежать на local Z = 0.0!
+                // Если у ранее сломанного разреза (от старой версии плагина) curCb.Max.Z улетел на +500 м наружу,
+                // принудительно возвращаем maxZ = 0.0 и гарантируем отрицательный minZ (глубина взгляда внутрь здания)!
+                double minZ;
+                double maxZ;
+                if (isSection)
+                {
+                    double farOff = view.get_Parameter(BuiltInParameter.VIEWER_BOUND_OFFSET_FAR)?.AsDouble() ?? (15000.0 * MmToFeet);
+                    if (farOff < 1500.0 * MmToFeet) farOff = 15000.0 * MmToFeet;
+                    maxZ = Math.Abs(curCb.Max.Z) > 0.01 ? 0.0 : curCb.Max.Z;
+                    minZ = curCb.Min.Z < -0.5 ? Math.Min(curCb.Min.Z, maxZ - (1500.0 * MmToFeet)) : (maxZ - farOff);
+                }
+                else
+                {
+                    minZ = Math.Min(curCb.Min.Z, -1000.0 * MmToFeet);
+                    maxZ = Math.Max(curCb.Max.Z, 500000.0 * MmToFeet);
+                }
 
                 BoundingBoxXYZ cropBox = new BoundingBoxXYZ
                 {
@@ -1302,7 +1640,7 @@ namespace RevitViewPlacer
         /// <summary>
         /// Собирает список характерных высотных отметок здания по ГОСТ (без учета генплана).
         /// </summary>
-        private static List<GostElevationItem> CollectElevationItems(Document doc, double zMin, double zMax)
+        private static List<GostElevationItem> CollectElevationItems(Document doc, double zMin, double zMax, double scaleFt)
         {
             List<GostElevationItem> rawItems = [];
 
@@ -1474,19 +1812,18 @@ namespace RevitViewPlacer
             double roofM = Math.Round(zMax * 0.3048, 3);
             rawItems.Add(new GostElevationItem(zMax, FormatGostElevation(roofM), "Конек", 85));
 
-            // 6. Фильтрация слишком близких отметок (< 350 мм друг от друга)
-            return FilterOverlappingElevations(rawItems);
+            // 6. Фильтрация слишком близких отметок (не менее 6.2 мм на листе, чтобы подписи никогда не налезали друг на друга!)
+            double minDistFt = Math.Max(350.0 * MmToFeet, 6.2 * scaleFt);
+            return FilterOverlappingElevations(rawItems, minDistFt);
         }
 
         /// <summary>
         /// Устраняет наложение близких отметок (оставляет более приоритетные).
         /// </summary>
-        private static List<GostElevationItem> FilterOverlappingElevations(List<GostElevationItem> items)
+        private static List<GostElevationItem> FilterOverlappingElevations(List<GostElevationItem> items, double minDistanceFt)
         {
             var sorted = items.OrderBy(i => i.ElevationFt).ToList();
             List<GostElevationItem> filtered = [];
-
-            const double minDistanceFt = 1.0; // ~300 мм
 
             foreach (GostElevationItem item in sorted)
             {
@@ -1748,7 +2085,7 @@ namespace RevitViewPlacer
                 Parameter? fontParam = newType.get_Parameter(BuiltInParameter.TEXT_FONT);
                 if (fontParam is { IsReadOnly: false })
                 {
-                    fontParam.Set("ISOCPEUR");
+                    fontParam.Set(SectionGostSettings.Load().GostFontName);
                 }
 
                 Parameter? boldParam = newType.get_Parameter(BuiltInParameter.TEXT_STYLE_BOLD);

@@ -47,6 +47,16 @@ Copy-Item (Join-Path $rootDir "bin\Release\net8.0-windows\*.dll") $pluginSubDir
 Copy-Item (Join-Path $rootDir "Лист (Форма3).rfa") $pluginSubDir
 Copy-Item (Join-Path $rootDir "Лист_(Форма3)без_надписи.rfa") $pluginSubDir
 Copy-Item (Join-Path $rootDir "ADSK_Марка_Помещение_ДваЗначения.rfa") $pluginSubDir
+$catalogSrcDir = Join-Path $rootDir "Catalogs"
+if (Test-Path $catalogSrcDir) {
+    $catalogDstDir = Join-Path $pluginSubDir "Catalogs"
+    New-Item -ItemType Directory -Path $catalogDstDir -Force | Out-Null
+    Copy-Item (Join-Path $catalogSrcDir "*.rvt") $catalogDstDir
+}
+$annotSrcDir = Join-Path $rootDir "Annotations"
+if (Test-Path $annotSrcDir) {
+    Copy-Item $annotSrcDir (Join-Path $pluginSubDir "Annotations") -Recurse -Force
+}
 
 # 4. Упаковка в ZIP
 Write-Host "[4/4] Создание ZIP-архива для отправки..." -ForegroundColor Yellow

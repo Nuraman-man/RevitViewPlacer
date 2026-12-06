@@ -39,6 +39,12 @@ for %%V in (2026 2025 2024) do (
         
         copy /y "%SOURCE_DIR%Files\RevitViewPlacer.addin" "%REVIT_ADDINS_BASE%\%%V\" >nul
         copy /y "%SOURCE_DIR%Files\RevitViewPlacer\*.*" "%REVIT_ADDINS_BASE%\%%V\RevitViewPlacer\" >nul 2>&1
+        if exist "%SOURCE_DIR%Files\RevitViewPlacer\Catalogs" (
+            xcopy /e /i /y "%SOURCE_DIR%Files\RevitViewPlacer\Catalogs" "%REVIT_ADDINS_BASE%\%%V\RevitViewPlacer\Catalogs" >nul 2>&1
+        )
+        if exist "%SOURCE_DIR%Files\RevitViewPlacer\Annotations" (
+            xcopy /e /i /y "%SOURCE_DIR%Files\RevitViewPlacer\Annotations" "%REVIT_ADDINS_BASE%\%%V\RevitViewPlacer\Annotations" >nul 2>&1
+        )
         copy /y "%SOURCE_DIR%Files\RevitViewPlacer\RevitViewPlacer.dll" "%REVIT_ADDINS_BASE%\%%V\" >nul 2>&1
         
         echo [OK] Плагин успешно установлен для Revit %%V!
@@ -55,6 +61,12 @@ if "%INSTALLED_COUNT%"=="0" (
     )
     copy /y "%SOURCE_DIR%Files\RevitViewPlacer.addin" "%REVIT_ADDINS_BASE%\2026\" >nul
     copy /y "%SOURCE_DIR%Files\RevitViewPlacer\*.*" "%REVIT_ADDINS_BASE%\2026\RevitViewPlacer\" >nul 2>&1
+    if exist "%SOURCE_DIR%Files\RevitViewPlacer\Catalogs" (
+        xcopy /e /i /y "%SOURCE_DIR%Files\RevitViewPlacer\Catalogs" "%REVIT_ADDINS_BASE%\2026\RevitViewPlacer\Catalogs" >nul 2>&1
+    )
+    if exist "%SOURCE_DIR%Files\RevitViewPlacer\Annotations" (
+        xcopy /e /i /y "%SOURCE_DIR%Files\RevitViewPlacer\Annotations" "%REVIT_ADDINS_BASE%\2026\RevitViewPlacer\Annotations" >nul 2>&1
+    )
     copy /y "%SOURCE_DIR%Files\RevitViewPlacer\RevitViewPlacer.dll" "%REVIT_ADDINS_BASE%\2026\" >nul 2>&1
     echo [OK] Плагин установлен в каталог Revit 2026!
     echo.

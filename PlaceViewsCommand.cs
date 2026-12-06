@@ -211,15 +211,21 @@ namespace RevitViewPlacer
                                 System.Text.RegularExpressions.Regex.IsMatch(sec.Name, @"(?:1[-–—]1|1\b|Продольн)", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
                             {
                                 selectedViewIds.Add(sec.Id);
-                                customViewScales[sec.Id] = gostStamp.AutoSection1Scale;
-                                customScalesByLong[sec.Id.Value] = gostStamp.AutoSection1Scale;
+                                if (!customScalesByLong.ContainsKey(sec.Id.Value))
+                                {
+                                    customViewScales[sec.Id] = gostStamp.AutoSection1Scale;
+                                    customScalesByLong[sec.Id.Value] = gostStamp.AutoSection1Scale;
+                                }
                             }
                             if (gostStamp.CreateAutoSection2 &&
                                 System.Text.RegularExpressions.Regex.IsMatch(sec.Name, @"(?:2[-–—]2|2\b|Поперечн)", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
                             {
                                 selectedViewIds.Add(sec.Id);
-                                customViewScales[sec.Id] = gostStamp.AutoSection2Scale;
-                                customScalesByLong[sec.Id.Value] = gostStamp.AutoSection2Scale;
+                                if (!customScalesByLong.ContainsKey(sec.Id.Value))
+                                {
+                                    customViewScales[sec.Id] = gostStamp.AutoSection2Scale;
+                                    customScalesByLong[sec.Id.Value] = gostStamp.AutoSection2Scale;
+                                }
                             }
                         }
                     }
@@ -249,26 +255,38 @@ namespace RevitViewPlacer
                             if (isSouth && gostStamp.CreateAutoElevSouth)
                             {
                                 selectedViewIds.Add(elev.Id);
-                                customViewScales[elev.Id] = gostStamp.AutoElevSouthScale;
-                                customScalesByLong[elev.Id.Value] = gostStamp.AutoElevSouthScale;
+                                if (!customScalesByLong.ContainsKey(elev.Id.Value))
+                                {
+                                    customViewScales[elev.Id] = gostStamp.AutoElevSouthScale;
+                                    customScalesByLong[elev.Id.Value] = gostStamp.AutoElevSouthScale;
+                                }
                             }
                             else if (isNorth && gostStamp.CreateAutoElevNorth)
                             {
                                 selectedViewIds.Add(elev.Id);
-                                customViewScales[elev.Id] = gostStamp.AutoElevNorthScale;
-                                customScalesByLong[elev.Id.Value] = gostStamp.AutoElevNorthScale;
+                                if (!customScalesByLong.ContainsKey(elev.Id.Value))
+                                {
+                                    customViewScales[elev.Id] = gostStamp.AutoElevNorthScale;
+                                    customScalesByLong[elev.Id.Value] = gostStamp.AutoElevNorthScale;
+                                }
                             }
                             else if (isEast && gostStamp.CreateAutoElevEast)
                             {
                                 selectedViewIds.Add(elev.Id);
-                                customViewScales[elev.Id] = gostStamp.AutoElevEastScale;
-                                customScalesByLong[elev.Id.Value] = gostStamp.AutoElevEastScale;
+                                if (!customScalesByLong.ContainsKey(elev.Id.Value))
+                                {
+                                    customViewScales[elev.Id] = gostStamp.AutoElevEastScale;
+                                    customScalesByLong[elev.Id.Value] = gostStamp.AutoElevEastScale;
+                                }
                             }
                             else if (isWest && gostStamp.CreateAutoElevWest)
                             {
                                 selectedViewIds.Add(elev.Id);
-                                customViewScales[elev.Id] = gostStamp.AutoElevWestScale;
-                                customScalesByLong[elev.Id.Value] = gostStamp.AutoElevWestScale;
+                                if (!customScalesByLong.ContainsKey(elev.Id.Value))
+                                {
+                                    customViewScales[elev.Id] = gostStamp.AutoElevWestScale;
+                                    customScalesByLong[elev.Id.Value] = gostStamp.AutoElevWestScale;
+                                }
                             }
                         }
                     }
@@ -1257,6 +1275,10 @@ namespace RevitViewPlacer
                 foreach (View v in allViews)
                 {
                     ViewGostStyler.CleanPreviousGostAnnotations(doc, v);
+                    if (v.ViewType == ViewType.Section)
+                    {
+                        SectionGostEngine.CleanPreviousSectionGostGraphics(doc, v);
+                    }
                     if (v is ViewPlan planView)
                     {
                         GostGridManager.CleanPreviousPlanAxisDimensions(doc, planView);
@@ -1273,7 +1295,8 @@ namespace RevitViewPlacer
                 foreach (ViewSheet s in allSheets)
                 {
                     List<ElementId> sheetNotesAndLines = new FilteredElementCollector(doc, s.Id)
-                        .WherePasses(new ElementMulticlassFilter(new List<Type> { typeof(TextNote), typeof(DetailCurve) }))
+                        .WherePasses(new ElementMulticlassFilter(new List<Type> { typeof(TextNote), typeof(CurveElement) }))
+                        .Where(e => e is TextNote or DetailCurve)
                         .Select(e => e.Id)
                         .ToList();
 

@@ -323,10 +323,23 @@ namespace RevitViewPlacer
             _buildingFootprintM = [];
             foreach (Curve curve in buildingLoop)
             {
-                XYZ p = curve.GetEndPoint(0);
-                double xM = UnitUtils.ConvertFromInternalUnits(p.X - center.X, UnitTypeId.Meters);
-                double yM = UnitUtils.ConvertFromInternalUnits(p.Y - center.Y, UnitTypeId.Meters);
-                _buildingFootprintM.Add(new Point2D(xM, yM));
+                if (curve is Autodesk.Revit.DB.Line)
+                {
+                    XYZ p = curve.GetEndPoint(0);
+                    double xM = UnitUtils.ConvertFromInternalUnits(p.X - center.X, UnitTypeId.Meters);
+                    double yM = UnitUtils.ConvertFromInternalUnits(p.Y - center.Y, UnitTypeId.Meters);
+                    _buildingFootprintM.Add(new Point2D(xM, yM));
+                }
+                else
+                {
+                    IList<XYZ> tess = curve.Tessellate();
+                    for (int i = 0; i < tess.Count - 1; i++)
+                    {
+                        double xM = UnitUtils.ConvertFromInternalUnits(tess[i].X - center.X, UnitTypeId.Meters);
+                        double yM = UnitUtils.ConvertFromInternalUnits(tess[i].Y - center.Y, UnitTypeId.Meters);
+                        _buildingFootprintM.Add(new Point2D(xM, yM));
+                    }
+                }
             }
 
             _buildingAreaM2 = CalculatePolygonArea(_buildingFootprintM);
@@ -1255,14 +1268,15 @@ namespace RevitViewPlacer
             // 4.1. Превью активных функциональных зон генплана (веранда, сквер, детская площадка и т.д.)
             DrawFunctionalZonesPreview(cx, cy);
 
-            // 5. Слой Контур здания сверху: чисто белого цвета с четким черным контуром по ГОСТ (без стен и помещений)!
+            // 5. Слой Контур здания сверху: реальный силуэт здания чисто белого цвета с четким черным контуром по ГОСТ!
             if (_buildingFootprintM.Count >= 3)
             {
                 WpfPolygon bldgPoly = new WpfPolygon
                 {
                     Fill = Brushes.White,
                     Stroke = Brushes.Black,
-                    StrokeThickness = 3.0
+                    StrokeThickness = 2.8,
+                    StrokeLineJoin = PenLineJoin.Round
                 };
                 foreach (Point2D p in _buildingFootprintM)
                 {
@@ -1270,8 +1284,9 @@ namespace RevitViewPlacer
                 }
                 _canvas.Children.Add(bldgPoly);
 
-                // Номер здания по ГОСТ 21.508 ("1") и габариты на белом контуре
-                System.Windows.Point bCenterSc = WorldToScreen(new Point2D(0, 0), cx, cy);
+                // Номер здания по ГОСТ 21.508 ("1") и габариты по центроиду внутри белого контура
+                Point2D bLabelWorld = ComputeBuildingLabelCenter(_buildingFootprintM);
+                System.Windows.Point bCenterSc = WorldToScreen(bLabelWorld, cx, cy);
 
                 Border bldgTag = new Border
                 {
@@ -2080,6 +2095,56 @@ namespace RevitViewPlacer
         // =========================================================================
         // ВСПОМОГАТЕЛЬНЫЕ МЕТОДЫ ГЕОМЕТРИИ И ТЕКСТУРНЫХ КИСТЕЙ WPF
         // =========================================================================
+
+        private static Point2D ComputeBuildingLabelCenter(List<Point2D> poly)
+        {
+            if (poly.Count < 3) return new Point2D(0, 0);
+
+            // Точный геометрический центроид полигона (формула шнурков)
+            double twiceArea = 0.0, cx = 0.0, cy = 0.0;
+            for (int i = 0; i < poly.Count; i++)
+            {
+                Point2D a = poly[i];
+                Point2D b = poly[(i + 1) % poly.Count];
+                double cross = (a.X * b.Y) - (b.X * a.Y);
+                twiceArea += cross;
+                cx += (a.X + b.X) * cross;
+                cy += (a.Y + b.Y) * cross;
+            }
+
+            if (Math.Abs(twiceArea) > 1e-4)
+            {
+                Point2D centroid = new Point2D(cx / (3.0 * twiceArea), cy / (3.0 * twiceArea));
+                if (SiteTreeFamilyManager.IsPointInPolygon(centroid.X, centroid.Y, poly))
+                {
+                    return centroid;
+                }
+            }
+
+            // Для Г/П-образного здания, если центроид оказался в вырезе — выбираем внутреннюю точку в наиболее широкой части
+            double minX = poly.Min(p => p.X), maxX = poly.Max(p => p.X);
+            double minY = poly.Min(p => p.Y), maxY = poly.Max(p => p.Y);
+            Point2D bestPt = new Point2D((minX + maxX) * 0.5, (minY + maxY) * 0.5);
+            double bestDist = -1.0;
+
+            for (int ix = 1; ix <= 9; ix++)
+            {
+                double x = minX + ((maxX - minX) * ix / 10.0);
+                for (int iy = 1; iy <= 9; iy++)
+                {
+                    double y = minY + ((maxY - minY) * iy / 10.0);
+                    if (!SiteTreeFamilyManager.IsPointInPolygon(x, y, poly)) continue;
+                    double d = SiteTreeFamilyManager.DistanceToPolygonEdges(x, y, poly);
+                    if (d > bestDist)
+                    {
+                        bestDist = d;
+                        bestPt = new Point2D(x, y);
+                    }
+                }
+            }
+
+            return bestPt;
+        }
 
         private static double CalculatePolygonArea(List<Point2D> pts)
         {

@@ -725,6 +725,11 @@ namespace RevitViewPlacer
 
         private static (string LeftAxis, string RightAxis) ResolveFacadeExtremeAxes(Document doc, View elevationView)
         {
+            if (SheetLayoutEngine.TryGetViewExtremeAxesLeftToRight(doc, elevationView, out string leftAxis, out string rightAxis))
+            {
+                return (leftAxis, rightAxis);
+            }
+
             (string numStart, string numEnd, string letStart, string letEnd) = SheetLayoutEngine.GetExtremeGridLabels(doc);
             string lower = elevationView.Name.ToLowerInvariant();
 

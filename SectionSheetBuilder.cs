@@ -24,14 +24,17 @@ namespace RevitViewPlacer
         // =========================================================================
 
         /// <summary>
-        /// Проверяет наличие архитектурных разрезов в проекте. Если их нет и соответствующие флаги включены,
-        /// автоматически строит продольный (1–1) и поперечный (2–2) разрезы через здание.
+        /// Проверяет наличие архитектурных разрезов в проекте. Если их нет (или старый авто-разрез был сбит за пределы здания)
+        /// и соответствующие флаги включены, автоматически строит продольный (1–1) и поперечный (2–2) разрезы
+        /// строго через тело здания (приоритетно через лестничную клетку / максимум стен и перекрытий)
+        /// и сразу применяет к ним ГОСТ-оформление.
         /// </summary>
         public static List<ViewSection> EnsureStandardSectionsExist(
             Document doc,
             BoundingBoxXYZ? buildingBox,
             bool createSec1 = true,
-            bool createSec2 = true)
+            bool createSec2 = true,
+            bool autoApplyGostStyle = true)
         {
             List<ViewSection> existingSections = new FilteredElementCollector(doc)
                 .OfClass(typeof(ViewSection))
@@ -64,30 +67,49 @@ namespace RevitViewPlacer
             double widthX = bMaxX - bMinX;
             double lengthY = bMaxY - bMinY;
             double heightZ = Math.Max(3000.0 * MmToFeet, bMaxZ - bMinZ);
-            double centerX = (bMinX + bMaxX) / 2.0;
-            double centerY = (bMinY + bMaxY) / 2.0;
             double baseZ = bMinZ;
 
             // Определяем ориентацию здания: продольная и поперечная оси
             bool isLongAlongX = widthX >= lengthY;
+            XYZ sec1AlongDir = isLongAlongX ? XYZ.BasisX : XYZ.BasisY;
+            XYZ sec2AlongDir = isLongAlongX ? XYZ.BasisY : XYZ.BasisX;
 
-            // 1. Разрез 1–1 (продольный)
-            bool hasSec1 = existingSections.Any(s => Regex.IsMatch(s.Name, @"(?:1[-–—]1|1\b|Продольн)", RegexOptions.IgnoreCase));
-            if (!hasSec1 && createSec1)
+            // 1. Разрез 1–1 (продольный — приоритетно через лестничную клетку и максимум конструкций)
+            ViewSection? existingSec1 = existingSections.FirstOrDefault(s =>
+                Regex.IsMatch(s.Name, @"(?:1[-–—]1|1\b|Продольн)", RegexOptions.IgnoreCase));
+
+            // Если старый авто-разрез (АР_Разрез 1–1) имеет секущую плоскость вне здания (например, после старого бага), пересоздаём его!
+            if (existingSec1 != null && createSec1 && IsBrokenAutoSectionOutsideBuilding(existingSec1, buildingBox))
+            {
+                if (TryDeleteViewSafely(doc, existingSec1))
+                {
+                    existingSections.Remove(existingSec1);
+                    existingSec1 = null;
+                }
+            }
+
+            if (existingSec1 == null && createSec1)
             {
                 try
                 {
-                    ViewSection sec1 = CreateSectionView(
+                    XYZ cutPt1 = FindBestSectionCutPoint(doc, buildingBox, sec1AlongDir, preferStairs: true);
+                    double depthAlongLook1 = ComputeRequiredFarClipDepth(buildingBox, cutPt1, sec1AlongDir);
+
+                    ViewSection sec1 = CreateSectionViewThroughPoint(
                         doc,
                         sectionVft.Id,
-                        isLongAlongX ? new XYZ(centerX, centerY, baseZ) : new XYZ(centerX, centerY, baseZ),
-                        isLongAlongX ? XYZ.BasisX : XYZ.BasisY,
+                        new XYZ(cutPt1.X, cutPt1.Y, baseZ),
+                        sec1AlongDir,
                         halfLengthFt: (isLongAlongX ? widthX : lengthY) * 0.55 + (2500.0 * MmToFeet),
                         depthBelowFt: 1500.0 * MmToFeet,
-                        heightAboveFt: heightZ + (2000.0 * MmToFeet),
-                        farClipDepthFt: Math.Min(isLongAlongX ? lengthY * 0.6 : widthX * 0.6, 12000.0 * MmToFeet));
+                        heightAboveFt: heightZ + (2500.0 * MmToFeet),
+                        farClipDepthFt: depthAlongLook1);
 
                     AssignUniqueViewName(doc, sec1, "АР_Разрез 1–1");
+                    if (autoApplyGostStyle)
+                    {
+                        try { ViewGostStyler.PrepareArchitecturalViewForGost(doc, sec1, buildingBox); } catch { }
+                    }
                     existingSections.Add(sec1);
                 }
                 catch
@@ -95,23 +117,41 @@ namespace RevitViewPlacer
                 }
             }
 
-            // 2. Разрез 2–2 (поперечный)
-            bool hasSec2 = existingSections.Any(s => Regex.IsMatch(s.Name, @"(?:2[-–—]2|2\b|Поперечн)", RegexOptions.IgnoreCase));
-            if (!hasSec2 && createSec2)
+            // 2. Разрез 2–2 (поперечный — через наиболее насыщенное поперечное сечение здания)
+            ViewSection? existingSec2 = existingSections.FirstOrDefault(s =>
+                Regex.IsMatch(s.Name, @"(?:2[-–—]2|2\b|Поперечн)", RegexOptions.IgnoreCase));
+
+            if (existingSec2 != null && createSec2 && IsBrokenAutoSectionOutsideBuilding(existingSec2, buildingBox))
+            {
+                if (TryDeleteViewSafely(doc, existingSec2))
+                {
+                    existingSections.Remove(existingSec2);
+                    existingSec2 = null;
+                }
+            }
+
+            if (existingSec2 == null && createSec2)
             {
                 try
                 {
-                    ViewSection sec2 = CreateSectionView(
+                    XYZ cutPt2 = FindBestSectionCutPoint(doc, buildingBox, sec2AlongDir, preferStairs: false);
+                    double depthAlongLook2 = ComputeRequiredFarClipDepth(buildingBox, cutPt2, sec2AlongDir);
+
+                    ViewSection sec2 = CreateSectionViewThroughPoint(
                         doc,
                         sectionVft.Id,
-                        new XYZ(centerX, centerY, baseZ),
-                        isLongAlongX ? XYZ.BasisY : XYZ.BasisX,
+                        new XYZ(cutPt2.X, cutPt2.Y, baseZ),
+                        sec2AlongDir,
                         halfLengthFt: (isLongAlongX ? lengthY : widthX) * 0.55 + (2500.0 * MmToFeet),
                         depthBelowFt: 1500.0 * MmToFeet,
-                        heightAboveFt: heightZ + (2000.0 * MmToFeet),
-                        farClipDepthFt: Math.Min(isLongAlongX ? widthX * 0.6 : lengthY * 0.6, 12000.0 * MmToFeet));
+                        heightAboveFt: heightZ + (2500.0 * MmToFeet),
+                        farClipDepthFt: depthAlongLook2);
 
                     AssignUniqueViewName(doc, sec2, "АР_Разрез 2–2");
+                    if (autoApplyGostStyle)
+                    {
+                        try { ViewGostStyler.PrepareArchitecturalViewForGost(doc, sec2, buildingBox); } catch { }
+                    }
                     existingSections.Add(sec2);
                 }
                 catch
@@ -122,34 +162,368 @@ namespace RevitViewPlacer
             return existingSections;
         }
 
-        private static ViewSection CreateSectionView(
+        /// <summary>
+        /// Проверяет, вылетела ли реальная секущая плоскость автосозданного разреза «АР_Разрез ...» за габариты здания
+        /// (включая случай старого бага, когда sec.Origin остался в здании, а CropBox.Max.Z улетел на +500 м наружу!).
+        /// </summary>
+        private static bool IsBrokenAutoSectionOutsideBuilding(ViewSection sec, BoundingBoxXYZ bBox)
+        {
+            if (sec.Name == null || !sec.Name.StartsWith("АР_Разрез", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            try
+            {
+                BoundingBoxXYZ? cb = sec.CropBox;
+                if (cb == null) return true;
+
+                // Если Max.Z оторван от локального 0 (старый баг +500 м) или Min.Z >= 0 — разрез сломан!
+                if (Math.Abs(cb.Max.Z) > (500.0 * MmToFeet) || cb.Min.Z >= -(200.0 * MmToFeet))
+                {
+                    return true;
+                }
+
+                // Вычисляем РЕАЛЬНУЮ точку на секущей плоскости разреза (local Z = cb.Max.Z)
+                XYZ actualCutPt = cb.Transform.OfPoint(new XYZ(0.0, 0.0, cb.Max.Z));
+                XYZ viewDir = sec.ViewDirection.Normalize();
+
+                XYZ[] corners =
+                [
+                    new XYZ(bBox.Min.X, bBox.Min.Y, 0), new XYZ(bBox.Max.X, bBox.Min.Y, 0),
+                    new XYZ(bBox.Max.X, bBox.Max.Y, 0), new XYZ(bBox.Min.X, bBox.Max.Y, 0)
+                ];
+
+                double minProj = double.MaxValue;
+                double maxProj = double.MinValue;
+                foreach (XYZ c in corners)
+                {
+                    double p = (c - actualCutPt).DotProduct(viewDir);
+                    minProj = Math.Min(minProj, p);
+                    maxProj = Math.Max(maxProj, p);
+                }
+
+                // Секущая плоскость должна строго пересекать тело здания (0 строго внутри [minProj .. maxProj])
+                double margin = 300.0 * MmToFeet;
+                return (minProj > -margin) || (maxProj < margin);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool TryDeleteViewSafely(Document doc, View view)
+        {
+            try
+            {
+                if (doc.ActiveView != null && doc.ActiveView.Id == view.Id)
+                {
+                    return false;
+                }
+                doc.Delete(view.Id);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Подбирает оптимальную точку секущей плоскости внутри здания:
+        /// 1) для главного разреза (preferStairs = true) — через лестничную клетку (ГОСТ 21.501);
+        /// 2) иначе сканирует сечения в зоне [20%..80%] и выбирает плоскость, реально рассекающую максимум стен и перекрытий.
+        /// </summary>
+        private static XYZ FindBestSectionCutPoint(
+            Document doc,
+            BoundingBoxXYZ bBox,
+            XYZ alongDir,
+            bool preferStairs)
+        {
+            double cx = (bBox.Min.X + bBox.Max.X) * 0.5;
+            double cy = (bBox.Min.Y + bBox.Max.Y) * 0.5;
+            XYZ fallbackCenter = new XYZ(cx, cy, bBox.Min.Z);
+
+            XYZ u = new XYZ(alongDir.X, alongDir.Y, 0.0).Normalize();
+            XYZ normal = new XYZ(-u.Y, u.X, 0.0).Normalize(); // перпендикуляр к плоскости разреза
+
+            // 1. Поиск лестничной клетки в здании
+            if (preferStairs)
+            {
+                try
+                {
+                    List<Element> stairs = new FilteredElementCollector(doc)
+                        .OfCategory(BuiltInCategory.OST_Stairs)
+                        .WhereElementIsNotElementType()
+                        .Where(s => !SheetLayoutEngine.IsSitePlanElement(doc, s))
+                        .ToList();
+
+                    BoundingBoxXYZ? bestStairBb = null;
+                    double bestDistToCenter = double.MaxValue;
+                    foreach (Element st in stairs)
+                    {
+                        BoundingBoxXYZ? bb = st.get_BoundingBox(null);
+                        if (bb == null) continue;
+                        XYZ stCenter = (bb.Min + bb.Max) * 0.5;
+                        if (stCenter.X < bBox.Min.X || stCenter.X > bBox.Max.X ||
+                            stCenter.Y < bBox.Min.Y || stCenter.Y > bBox.Max.Y)
+                        {
+                            continue;
+                        }
+                        double d = Math.Sqrt(Math.Pow(stCenter.X - cx, 2) + Math.Pow(stCenter.Y - cy, 2));
+                        if (d < bestDistToCenter)
+                        {
+                            bestDistToCenter = d;
+                            bestStairBb = bb;
+                        }
+                    }
+
+                    if (bestStairBb != null)
+                    {
+                        XYZ stMid = (bestStairBb.Min + bestStairBb.Max) * 0.5;
+                        // Проецируем центр здания на плоскость, проходящую через середину лестницы
+                        double shiftN = (stMid - fallbackCenter).DotProduct(normal);
+                        XYZ stairCut = fallbackCenter + (shiftN * normal);
+                        return new XYZ(stairCut.X, stairCut.Y, bBox.Min.Z);
+                    }
+                }
+                catch { }
+            }
+
+            // 2. Сканируем 19 сечений поперек normal в центральной зоне [20%..80%] и считаем пересечения
+            //    со стенами/перекрытиями, а также даём бонус за пересечение зала / террасы (ГОСТ 21.501)
+            try
+            {
+                List<BoundingBoxXYZ> hallOrTerraceBoxes = [];
+                try
+                {
+                    foreach (Autodesk.Revit.DB.Architecture.Room rm in new FilteredElementCollector(doc)
+                        .OfCategory(BuiltInCategory.OST_Rooms)
+                        .WhereElementIsNotElementType()
+                        .OfType<Autodesk.Revit.DB.Architecture.Room>())
+                    {
+                        if (rm.Area <= 1e-4) continue;
+                        string rName = rm.get_Parameter(BuiltInParameter.ROOM_NAME)?.AsString() ?? string.Empty;
+                        if (rName.Contains("зал", StringComparison.OrdinalIgnoreCase) ||
+                            rName.Contains("террас", StringComparison.OrdinalIgnoreCase) ||
+                            rName.Contains("холл", StringComparison.OrdinalIgnoreCase) ||
+                            rName.Contains("гостин", StringComparison.OrdinalIgnoreCase) ||
+                            rName.Contains("hall", StringComparison.OrdinalIgnoreCase) ||
+                            rName.Contains("terrace", StringComparison.OrdinalIgnoreCase))
+                        {
+                            BoundingBoxXYZ? rb = rm.get_BoundingBox(null);
+                            if (rb != null) hallOrTerraceBoxes.Add(rb);
+                        }
+                    }
+                }
+                catch { }
+
+                List<BoundingBoxXYZ> buildingElemBoxes = [];
+                foreach (Element el in new FilteredElementCollector(doc)
+                    .WhereElementIsNotElementType()
+                    .WherePasses(new LogicalOrFilter(new List<ElementFilter>
+                    {
+                        new ElementCategoryFilter(BuiltInCategory.OST_Walls),
+                        new ElementCategoryFilter(BuiltInCategory.OST_Floors),
+                        new ElementCategoryFilter(BuiltInCategory.OST_Roofs)
+                    }))
+                    .Where(e => !SheetLayoutEngine.IsSitePlanElement(doc, e)))
+                {
+                    BoundingBoxXYZ? bb = el.get_BoundingBox(null);
+                    if (bb != null) buildingElemBoxes.Add(bb);
+                }
+
+                if (buildingElemBoxes.Count == 0)
+                {
+                    return fallbackCenter;
+                }
+
+                XYZ[] bCorners =
+                [
+                    new XYZ(bBox.Min.X, bBox.Min.Y, 0), new XYZ(bBox.Max.X, bBox.Min.Y, 0),
+                    new XYZ(bBox.Max.X, bBox.Max.Y, 0), new XYZ(bBox.Min.X, bBox.Max.Y, 0)
+                ];
+                double nMin = bCorners.Min(c => c.DotProduct(normal));
+                double nMax = bCorners.Max(c => c.DotProduct(normal));
+                double nSpan = nMax - nMin;
+                if (nSpan < 1.0) return fallbackCenter;
+
+                double nCenter = (nMin + nMax) * 0.5;
+                double bestN = nCenter;
+                double bestScore = -1.0;
+
+                const int steps = 19;
+                for (int i = 0; i < steps; i++)
+                {
+                    double frac = 0.20 + (0.60 * i / (steps - 1));
+                    double nCand = nMin + (nSpan * frac);
+
+                    int hits = 0;
+                    foreach (BoundingBoxXYZ eb in buildingElemBoxes)
+                    {
+                        double eMin = Math.Min(
+                            Math.Min(new XYZ(eb.Min.X, eb.Min.Y, 0).DotProduct(normal), new XYZ(eb.Max.X, eb.Min.Y, 0).DotProduct(normal)),
+                            Math.Min(new XYZ(eb.Min.X, eb.Max.Y, 0).DotProduct(normal), new XYZ(eb.Max.X, eb.Max.Y, 0).DotProduct(normal)));
+                        double eMax = Math.Max(
+                            Math.Max(new XYZ(eb.Min.X, eb.Min.Y, 0).DotProduct(normal), new XYZ(eb.Max.X, eb.Min.Y, 0).DotProduct(normal)),
+                            Math.Max(new XYZ(eb.Min.X, eb.Max.Y, 0).DotProduct(normal), new XYZ(eb.Max.X, eb.Max.Y, 0).DotProduct(normal)));
+
+                        if (nCand >= eMin && nCand <= eMax)
+                        {
+                            hits++;
+                        }
+                    }
+
+                    // Бонус за пересечение зала или террасы (особенно важно для 2-этажных зданий с террасой)
+                    foreach (BoundingBoxXYZ hb in hallOrTerraceBoxes)
+                    {
+                        double hMin = Math.Min(
+                            Math.Min(new XYZ(hb.Min.X, hb.Min.Y, 0).DotProduct(normal), new XYZ(hb.Max.X, hb.Min.Y, 0).DotProduct(normal)),
+                            Math.Min(new XYZ(hb.Min.X, hb.Max.Y, 0).DotProduct(normal), new XYZ(hb.Max.X, hb.Max.Y, 0).DotProduct(normal)));
+                        double hMax = Math.Max(
+                            Math.Max(new XYZ(hb.Min.X, hb.Min.Y, 0).DotProduct(normal), new XYZ(hb.Max.X, hb.Min.Y, 0).DotProduct(normal)),
+                            Math.Max(new XYZ(hb.Min.X, hb.Max.Y, 0).DotProduct(normal), new XYZ(hb.Max.X, hb.Max.Y, 0).DotProduct(normal)));
+                        if (nCand >= hMin && nCand <= hMax) hits += 5;
+                    }
+
+                    // Лёгкий приоритет сечениям ближе к центру здания при равном числе пересечений
+                    double centerBias = 1.0 - (Math.Abs(frac - 0.5) * 0.25);
+                    double score = hits * centerBias;
+                    if (score > bestScore)
+                    {
+                        bestScore = score;
+                        bestN = nCand;
+                    }
+                }
+
+                double deltaN = bestN - fallbackCenter.DotProduct(normal);
+                XYZ res = fallbackCenter + (deltaN * normal);
+                return new XYZ(res.X, res.Y, bBox.Min.Z);
+            }
+            catch
+            {
+                return fallbackCenter;
+            }
+        }
+
+        private static double ComputeRequiredFarClipDepth(BoundingBoxXYZ bBox, XYZ cutPt, XYZ alongDir)
+        {
+            XYZ u = alongDir.Normalize();
+            XYZ w = u.CrossProduct(XYZ.BasisZ).Normalize();
+
+            XYZ[] corners =
+            [
+                new XYZ(bBox.Min.X, bBox.Min.Y, 0), new XYZ(bBox.Max.X, bBox.Min.Y, 0),
+                new XYZ(bBox.Max.X, bBox.Max.Y, 0), new XYZ(bBox.Min.X, bBox.Max.Y, 0)
+            ];
+
+            // Берём максимальное расстояние от секущей плоскости до дальней границы здания (+ 2 м запаса)
+            double maxDist = corners.Max(c => Math.Abs((c - cutPt).DotProduct(w)));
+            return Math.Max(6000.0 * MmToFeet, Math.Min(maxDist + (2000.0 * MmToFeet), 35000.0 * MmToFeet));
+        }
+
+        /// <summary>
+        /// Создаёт ViewSection строго через заданную точку cutPoint внутри здания:
+        /// - в Revit у созданного ViewSection секущая плоскость лежит на local Z = CropBox.Max.Z (= 0.0),
+        ///   а глубина взгляда уходит в отрицательные Z (CropBox.Min.Z = -clipDepth);
+        /// - после создания проверяет фактическую точку секущей плоскости (cb.Transform.OfPoint(0, 0, cb.Max.Z))
+        ///   и направление осей слева направо (RightDirection по ГОСТ: +X для продольного, +Y для поперечного).
+        /// </summary>
+        private static ViewSection CreateSectionViewThroughPoint(
             Document doc,
             ElementId sectionVftId,
-            XYZ centerPoint,
+            XYZ cutPoint,
             XYZ alongDir,
             double halfLengthFt,
             double depthBelowFt,
             double heightAboveFt,
             double farClipDepthFt)
         {
-            XYZ u = alongDir.Normalize();
-            XYZ v = XYZ.BasisZ;
-            XYZ w = u.CrossProduct(v).Normalize();
+            double clipDepth = Math.Max(3000.0 * MmToFeet, farClipDepthFt);
+            XYZ desiredRight = alongDir.Normalize();
 
-            Transform t = Transform.Identity;
-            t.Origin = centerPoint;
-            t.BasisX = u;
-            t.BasisY = v;
-            t.BasisZ = w;
-
-            BoundingBoxXYZ sectionBox = new BoundingBoxXYZ
+            ViewSection BuildAtOrigin(XYZ originPt, XYZ basisXDir)
             {
-                Transform = t,
-                Min = new XYZ(-halfLengthFt, -depthBelowFt, -1000.0 * MmToFeet),
-                Max = new XYZ(halfLengthFt, heightAboveFt, Math.Max(2000.0 * MmToFeet, farClipDepthFt))
-            };
+                XYZ u = basisXDir.Normalize();
+                XYZ v = XYZ.BasisZ;
+                XYZ w = u.CrossProduct(v).Normalize();
 
-            return ViewSection.CreateSection(doc, sectionVftId, sectionBox);
+                Transform t = Transform.Identity;
+                t.Origin = originPt;
+                t.BasisX = u;
+                t.BasisY = v;
+                t.BasisZ = w;
+
+                // В Revit: Min.Z = -clipDepth (дальняя граница вглубь здания), Max.Z = 0.0 (секущая плоскость строго в originPt!)
+                BoundingBoxXYZ sectionBox = new BoundingBoxXYZ
+                {
+                    Transform = t,
+                    Min = new XYZ(-halfLengthFt, -depthBelowFt, -clipDepth),
+                    Max = new XYZ(halfLengthFt, heightAboveFt, 0.0)
+                };
+
+                return ViewSection.CreateSection(doc, sectionVftId, sectionBox);
+            }
+
+            // Для соответствия ГОСТ-порядку осей слева направо (1..N по +X, А..Я по +Y)
+            // проверяем реальный RightDirection после создания и при инверсии разворачиваем базис!
+            XYZ basisX = desiredRight;
+            ViewSection sec = BuildAtOrigin(cutPoint, basisX);
+            doc.Regenerate();
+
+            try
+            {
+                if (sec.RightDirection.DotProduct(desiredRight) < -0.5)
+                {
+                    basisX = -desiredRight;
+                    doc.Delete(sec.Id);
+                    sec = BuildAtOrigin(cutPoint, basisX);
+                    doc.Regenerate();
+                }
+
+                // Самопроверка РЕАЛЬНОЙ секущей плоскости: cb.Transform.OfPoint(0, 0, cb.Max.Z) обязана лежать в cutPoint!
+                BoundingBoxXYZ cb = sec.CropBox;
+                XYZ vDir = sec.ViewDirection.Normalize();
+                XYZ actualCutPt = cb.Transform.OfPoint(new XYZ(0.0, 0.0, cb.Max.Z));
+                double planeShift = (actualCutPt - cutPoint).DotProduct(vDir);
+
+                if (Math.Abs(planeShift) > (150.0 * MmToFeet))
+                {
+                    XYZ correctedOrigin = cutPoint - (planeShift * vDir);
+                    doc.Delete(sec.Id);
+                    sec = BuildAtOrigin(correctedOrigin, basisX);
+                    doc.Regenerate();
+                }
+
+                // Принудительно закрепляем CropBox.Max.Z = 0.0 (секущая плоскость) и Min.Z = -clipDepth (глубина)
+                BoundingBoxXYZ finalCb = sec.CropBox;
+                if (Math.Abs(finalCb.Max.Z) > 0.01 || finalCb.Min.Z >= -0.1)
+                {
+                    sec.CropBox = new BoundingBoxXYZ
+                    {
+                        Transform = finalCb.Transform,
+                        Min = new XYZ(finalCb.Min.X, finalCb.Min.Y, -clipDepth),
+                        Max = new XYZ(finalCb.Max.X, finalCb.Max.Y, 0.0)
+                    };
+                }
+
+                // Включаем дальнее отсечение и задаём точную глубину видимости разреза
+                Parameter? farActive = sec.get_Parameter(BuiltInParameter.VIEWER_BOUND_ACTIVE_FAR);
+                if (farActive is { IsReadOnly: false })
+                {
+                    farActive.Set(1); // Подрезка без линии (Clip without line)
+                }
+
+                Parameter? farOffset = sec.get_Parameter(BuiltInParameter.VIEWER_BOUND_OFFSET_FAR);
+                if (farOffset is { IsReadOnly: false })
+                {
+                    farOffset.Set(clipDepth);
+                }
+            }
+            catch { }
+
+            return sec;
         }
 
         private static void AssignUniqueViewName(Document doc, View view, string baseName)
@@ -264,20 +638,105 @@ namespace RevitViewPlacer
         // =========================================================================
 
         /// <summary>
-        /// Сканирует кровли, перекрытия и наружные стены модели, извлекая их слои и толщины.
-        /// При отсутствии многослойности в модели формирует нормативные слои по СП 17.13330 / СП 29.13330.
+        /// Сканирует реально размещённые кровли, полы, перекрытия и наружные стены модели,
+        /// извлекая их слои и толщины из CompoundStructure. Единый источник для выносок на разрезе и ведомости на листе!
         /// </summary>
         public static List<ConstructionCallout> ExtractModelConstructionCallouts(Document doc)
         {
             List<ConstructionCallout> callouts = [];
 
-            // 1. Инверсионная кровля (Кр-1) — нормативный пирог по СП 17.13330 / СН РК (или из модели, если задан тип инверсионной кровли)
+            // 1. Кровля (Кр-1)
             ConstructionCallout? roofCallout = ExtractRoofCallout(doc);
             callouts.Add(roofCallout ?? GetDefaultRoofCallout());
 
-            // 2. Междуэтажное перекрытие, пол по грунту и стены временно скрыты ("оставь только материалы крыши на время")
+            // 2. Пол 1-го этажа / по грунту (П-1)
+            ConstructionCallout? groundFloorCallout = ExtractGroundFloorCallout(doc);
+            callouts.Add(groundFloorCallout ?? GetDefaultGroundFloorCallout());
+
+            // 3. Междуэтажное перекрытие (Пр-1)
+            ConstructionCallout? floorCallout = ExtractFloorCallout(doc);
+            callouts.Add(floorCallout ?? GetDefaultFloorCallout());
+
+            // 4. Наружная стена (Стен-1)
+            ConstructionCallout? wallCallout = ExtractWallCallout(doc);
+            if (wallCallout != null)
+            {
+                callouts.Add(wallCallout);
+            }
+            else
+            {
+                callouts.Add(new ConstructionCallout("Наружная стена", "Стен-1",
+                [
+                    new LayerItem(1, "Наружная отделка (штукатурка / облицовка)", 20.0),
+                    new LayerItem(2, "Утеплитель (минераловатные плиты)", 150.0),
+                    new LayerItem(3, "Несущий слой (железобетон / кладка)", 250.0),
+                    new LayerItem(4, "Внутренняя штукатурка", 20.0)
+                ]));
+            }
 
             return callouts;
+        }
+
+        private static ConstructionCallout? ExtractGroundFloorCallout(Document doc)
+        {
+            try
+            {
+                List<Floor> floors = new FilteredElementCollector(doc)
+                    .OfCategory(BuiltInCategory.OST_Floors)
+                    .WhereElementIsNotElementType()
+                    .OfType<Floor>()
+                    .Where(f => !SheetLayoutEngine.IsSitePlanElement(doc, f))
+                    .Where(f =>
+                    {
+                        if (doc.GetElement(f.GetTypeId()) is not FloorType ft) return false;
+                        if (ft.IsFoundationSlab) return false;
+                        string n = ft.Name ?? string.Empty;
+                        if (n.Contains("фундамент", StringComparison.OrdinalIgnoreCase) ||
+                            n.Contains("foundation", StringComparison.OrdinalIgnoreCase) ||
+                            n.Contains("подготов", StringComparison.OrdinalIgnoreCase) ||
+                            n.Contains("подбетон", StringComparison.OrdinalIgnoreCase) ||
+                            n.Contains("lean", StringComparison.OrdinalIgnoreCase) ||
+                            n.Contains("отмост", StringComparison.OrdinalIgnoreCase) ||
+                            n.Contains("кровл", StringComparison.OrdinalIgnoreCase) ||
+                            n.Contains("roof", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return false;
+                        }
+                        return ft.GetCompoundStructure()?.LayerCount > 0;
+                    })
+                    .ToList();
+
+                if (floors.Count == 0) return null;
+
+                // Приоритет: пол 1-го этажа вблизи отметки ±0,000 (|Max.Z| <= 800 мм), с приоритетом многослойных и наибольших по площади
+                double zeroBandFt = 800.0 * MmToFeet;
+                var ranked = floors
+                    .Select(f =>
+                    {
+                        BoundingBoxXYZ? bb = f.get_BoundingBox(null);
+                        double topZ = bb?.Max.Z ?? 0.0;
+                        double minZ = bb?.Min.Z ?? 0.0;
+                        double areaProxy = bb != null ? Math.Abs((bb.Max.X - bb.Min.X) * (bb.Max.Y - bb.Min.Y)) : 0.0;
+                        FloorType ft = (FloorType)doc.GetElement(f.GetTypeId());
+                        int layerCnt = ft.GetCompoundStructure()?.LayerCount ?? 0;
+                        bool nearZero = Math.Abs(topZ) <= zeroBandFt || (minZ <= zeroBandFt && topZ >= -zeroBandFt);
+                        return (Floor: f, Type: ft, NearZero: nearZero, LayerCnt: layerCnt, Area: areaProxy, MinZ: minZ);
+                    })
+                    .OrderByDescending(x => x.NearZero)
+                    .ThenByDescending(x => x.LayerCnt > 1)
+                    .ThenByDescending(x => x.Area)
+                    .ThenBy(x => x.MinZ)
+                    .ToList();
+
+                FloorType bestFt = ranked[0].Type;
+                List<LayerItem> layers = ParseCompoundStructureLayers(doc, bestFt.GetCompoundStructure());
+                if (layers.Count > 0)
+                {
+                    return new ConstructionCallout("Пол 1-го этажа", "П-1", layers);
+                }
+            }
+            catch { }
+            return null;
         }
 
         private static ConstructionCallout? ExtractRoofCallout(Document doc)
@@ -297,6 +756,11 @@ namespace RevitViewPlacer
                     .Cast<RoofType>()
                     .FirstOrDefault(rt => placedRoofTypeIds.Contains(rt.Id) &&
                                           rt.Name.Contains("инверсион", StringComparison.OrdinalIgnoreCase) &&
+                                          rt.GetCompoundStructure()?.LayerCount > 1)
+                    ?? new FilteredElementCollector(doc)
+                    .OfClass(typeof(RoofType))
+                    .Cast<RoofType>()
+                    .FirstOrDefault(rt => placedRoofTypeIds.Contains(rt.Id) &&
                                           rt.GetCompoundStructure()?.LayerCount > 1);
 
                 if (roofType == null)
@@ -308,7 +772,12 @@ namespace RevitViewPlacer
                 List<LayerItem> layers = ParseCompoundStructureLayers(doc, cs);
                 if (layers.Count > 0)
                 {
-                    return new ConstructionCallout("Инверсионная кровля", "Кр-1", layers);
+                    string title = roofType.Name.Contains("инверсион", StringComparison.OrdinalIgnoreCase)
+                        ? "Инверсионная кровля"
+                        : (Regex.IsMatch(roofType.Name, @"[А-Яа-яЁё]")
+                            ? CleanMaterialName(roofType.Name)
+                            : "Кровля");
+                    return new ConstructionCallout(title, "Кр-1", layers);
                 }
             }
             catch
@@ -321,10 +790,29 @@ namespace RevitViewPlacer
         {
             try
             {
+                // Берём реально размещённое междуэтажное перекрытие (выше +0.5 м), либо любое многослойное перекрытие в модели
+                List<Floor> placedFloors = new FilteredElementCollector(doc)
+                    .OfCategory(BuiltInCategory.OST_Floors)
+                    .WhereElementIsNotElementType()
+                    .OfType<Floor>()
+                    .Where(f => !SheetLayoutEngine.IsSitePlanElement(doc, f))
+                    .ToList();
+
+                HashSet<ElementId> upperFloorTypeIds = placedFloors
+                    .Where(f => (f.get_BoundingBox(null)?.Min.Z ?? 0.0) > (500.0 * MmToFeet))
+                    .Select(f => f.GetTypeId())
+                    .ToHashSet();
+
+                HashSet<ElementId> allFloorTypeIds = placedFloors.Select(f => f.GetTypeId()).ToHashSet();
+
                 FloorType? floorType = new FilteredElementCollector(doc)
                     .OfClass(typeof(FloorType))
                     .Cast<FloorType>()
-                    .FirstOrDefault(ft => ft.GetCompoundStructure()?.LayerCount > 1);
+                    .FirstOrDefault(ft => upperFloorTypeIds.Contains(ft.Id) && ft.GetCompoundStructure()?.LayerCount > 0)
+                    ?? new FilteredElementCollector(doc)
+                    .OfClass(typeof(FloorType))
+                    .Cast<FloorType>()
+                    .FirstOrDefault(ft => allFloorTypeIds.Contains(ft.Id) && ft.GetCompoundStructure()?.LayerCount > 1);
 
                 if (floorType == null)
                 {
@@ -348,10 +836,101 @@ namespace RevitViewPlacer
         {
             try
             {
-                WallType? wallType = new FilteredElementCollector(doc)
+                // Берём реально размещённые НАРУЖНЫЕ стены модели — строго исключаем внутренние перегородки (ГКЛ/Interior/Partition)!
+                List<Wall> placedWalls = new FilteredElementCollector(doc)
+                    .OfCategory(BuiltInCategory.OST_Walls)
+                    .WhereElementIsNotElementType()
+                    .OfType<Wall>()
+                    .Where(w => !SheetLayoutEngine.IsSitePlanElement(doc, w))
+                    .ToList();
+
+                if (placedWalls.Count == 0) return null;
+
+                // Считаем суммарную длину каждого типа стен в модели (наружные стены обычно длинные и толстые)
+                Dictionary<long, double> totalLenByTypeId = [];
+                foreach (Wall w in placedWalls)
+                {
+                    long tid = w.GetTypeId().Value;
+                    double len = 0.0;
+                    try
+                    {
+                        if (w.Location is LocationCurve { Curve: Curve c }) len = c.Length;
+                    }
+                    catch { }
+                    totalLenByTypeId[tid] = totalLenByTypeId.TryGetValue(tid, out double prev) ? prev + len : len;
+                }
+
+                static bool IsInteriorOrNonExteriorWall(WallType wt)
+                {
+                    if (wt.Function == WallFunction.Interior ||
+                        wt.Function == WallFunction.Foundation ||
+                        wt.Function == WallFunction.Retaining)
+                    {
+                        return true;
+                    }
+
+                    string n = wt.Name ?? string.Empty;
+                    string[] badKeywords =
+                    [
+                        "перегород", "внутр", "interior", "partition", "гкл", "gypsum", "drywall",
+                        "сантех", "шахт", "shaft", "фундамент", "foundation", "цокол",
+                        "парапет", "parapet", "отмост", "борт", "огражд", "забор"
+                    ];
+                    foreach (string kw in badKeywords)
+                    {
+                        if (n.Contains(kw, StringComparison.OrdinalIgnoreCase)) return true;
+                    }
+                    return false;
+                }
+
+                static bool LooksExplicitlyExteriorName(WallType wt)
+                {
+                    string n = wt.Name ?? string.Empty;
+                    return n.Contains("наруж", StringComparison.OrdinalIgnoreCase) ||
+                           n.Contains("фасад", StringComparison.OrdinalIgnoreCase) ||
+                           n.Contains("exterior", StringComparison.OrdinalIgnoreCase) ||
+                           n.Contains("внешн", StringComparison.OrdinalIgnoreCase);
+                }
+
+                List<WallType> placedBasicTypes = new FilteredElementCollector(doc)
                     .OfClass(typeof(WallType))
                     .Cast<WallType>()
-                    .FirstOrDefault(wt => wt.Kind == WallKind.Basic && wt.GetCompoundStructure()?.LayerCount > 1);
+                    .Where(wt => totalLenByTypeId.ContainsKey(wt.Id.Value) &&
+                                 wt.Kind == WallKind.Basic &&
+                                 wt.GetCompoundStructure()?.LayerCount > 0)
+                    .ToList();
+
+                List<WallType> nonInterior = placedBasicTypes
+                    .Where(wt => !IsInteriorOrNonExteriorWall(wt))
+                    .ToList();
+
+                double minExtWidthFt = 180.0 * MmToFeet;
+
+                // Приоритет 1: WallFunction.Exterior (сначала многослойные и >=180 мм, затем любые Exterior по толщине и длине!)
+                WallType? wallType = nonInterior
+                    .Where(wt => wt.Function == WallFunction.Exterior)
+                    .OrderByDescending(wt => (wt.GetCompoundStructure()?.LayerCount ?? 0) > 1)
+                    .ThenByDescending(wt => wt.Width >= minExtWidthFt)
+                    .ThenByDescending(wt => wt.Width)
+                    .ThenByDescending(wt => totalLenByTypeId.TryGetValue(wt.Id.Value, out double l) ? l : 0.0)
+                    .FirstOrDefault()
+                    // Приоритет 2: Явно названные наружными/фасадными
+                    ?? nonInterior
+                    .Where(LooksExplicitlyExteriorName)
+                    .OrderByDescending(wt => (wt.GetCompoundStructure()?.LayerCount ?? 0) > 1)
+                    .ThenByDescending(wt => wt.Width)
+                    .FirstOrDefault()
+                    // Приоритет 3: Самая толстая не-перегородочная стена (>= 180 мм)
+                    ?? nonInterior
+                    .Where(wt => wt.Width >= minExtWidthFt)
+                    .OrderByDescending(wt => (wt.GetCompoundStructure()?.LayerCount ?? 0) > 1)
+                    .ThenByDescending(wt => wt.Width)
+                    .ThenByDescending(wt => totalLenByTypeId.TryGetValue(wt.Id.Value, out double l) ? l : 0.0)
+                    .FirstOrDefault()
+                    // Приоритет 4: Любая не-перегородочная стена (даже тоньше 180 мм), но НИКОГДА не ГКЛ-перегородка!
+                    ?? nonInterior
+                    .OrderByDescending(wt => wt.Width)
+                    .FirstOrDefault();
 
                 if (wallType == null)
                 {
@@ -382,36 +961,39 @@ namespace RevitViewPlacer
                 double thkMm = Math.Round(layer.Width / MmToFeet);
                 if (thkMm <= 0.5) continue;
 
-                string matName = "Конструктивный слой";
+                string matName;
                 if (layer.MaterialId != ElementId.InvalidElementId && doc.GetElement(layer.MaterialId) is Material m)
                 {
-                    matName = CleanMaterialName(m.Name);
+                    matName = LocalizeLayerName(CleanMaterialName(m.Name), layer.Function);
                 }
                 else
                 {
-                    string fName = layer.Function.ToString();
-                    if (fName.Contains("Thermal", StringComparison.OrdinalIgnoreCase) || fName.Contains("Insulation", StringComparison.OrdinalIgnoreCase))
-                    {
-                        matName = "Минераловатный утеплитель";
-                    }
-                    else
-                    {
-                        matName = layer.Function switch
-                        {
-                            MaterialFunctionAssignment.Structure => "Монолитный железобетон B25",
-                            MaterialFunctionAssignment.Substrate => "Цементно-песчаная стяжка",
-                            MaterialFunctionAssignment.Finish1 => "Чистовое покрытие",
-                            MaterialFunctionAssignment.Finish2 => "Внутренняя отделка",
-                            MaterialFunctionAssignment.Membrane => "Пароизоляционная мембрана",
-                            _ => "Слой конструкции"
-                        };
-                    }
+                    matName = FallbackRussianLayerByFunction(layer.Function);
                 }
 
                 items.Add(new LayerItem(num++, matName, thkMm));
             }
 
             return items;
+        }
+
+        private static string FallbackRussianLayerByFunction(MaterialFunctionAssignment function)
+        {
+            string fName = function.ToString();
+            if (fName.Contains("Thermal", StringComparison.OrdinalIgnoreCase) || fName.Contains("Insulation", StringComparison.OrdinalIgnoreCase))
+            {
+                return "Минераловатный утеплитель";
+            }
+
+            return function switch
+            {
+                MaterialFunctionAssignment.Structure => "Несущий слой (железобетон / кладка)",
+                MaterialFunctionAssignment.Substrate => "Цементно-песчаная стяжка / основание",
+                MaterialFunctionAssignment.Finish1 => "Наружная отделка (штукатурка / облицовка)",
+                MaterialFunctionAssignment.Finish2 => "Внутренняя отделка (штукатурка / окраска)",
+                MaterialFunctionAssignment.Membrane => "Паро-/гидроизоляционная мембрана",
+                _ => "Конструктивный слой"
+            };
         }
 
         private static string CleanMaterialName(string raw)
@@ -493,7 +1075,7 @@ namespace RevitViewPlacer
             try
             {
                 List<ElementId> oldElements = new FilteredElementCollector(doc, sheet.Id)
-                    .WherePasses(new ElementMulticlassFilter(new List<Type> { typeof(TextNote), typeof(DetailCurve) }))
+                    .WherePasses(new ElementMulticlassFilter(new List<Type> { typeof(TextNote), typeof(CurveElement) }))
                     .Where(e =>
                     {
                         if (e is TextNote tn)
@@ -502,10 +1084,11 @@ namespace RevitViewPlacer
                             string typeName = tType?.Name ?? string.Empty;
                             string text = tn.Text ?? string.Empty;
                             return typeName.StartsWith("АР_ГОСТ_", StringComparison.OrdinalIgnoreCase) ||
+                                   typeName.StartsWith("ГОСТ_", StringComparison.OrdinalIgnoreCase) ||
                                    typeName.Contains("Табл", StringComparison.OrdinalIgnoreCase) ||
                                    text.Contains("Ведомость", StringComparison.OrdinalIgnoreCase) ||
                                    text.Contains("Конструкция", StringComparison.OrdinalIgnoreCase) ||
-                                   text.Contains("Кр-1") || text.Contains("Пр-1") || text.Contains("П-1") ||
+                                   text.Contains("Кр-1") || text.Contains("Пр-1") || text.Contains("П-1") || text.Contains("Стен-1") ||
                                    text.Contains("Инверсионная", StringComparison.OrdinalIgnoreCase) ||
                                    text.Contains("Балласт", StringComparison.OrdinalIgnoreCase) ||
                                    text.Contains("геотекстиль", StringComparison.OrdinalIgnoreCase) ||
@@ -648,19 +1231,101 @@ namespace RevitViewPlacer
             return startTopYFt - currentYFt;
         }
 
-        private static string LocalizeLayerName(string rawName)
+        public static string LocalizeLayerName(string rawName, MaterialFunctionAssignment? layerFunction = null)
         {
-            if (string.IsNullOrWhiteSpace(rawName)) return "Слой конструкции";
+            if (string.IsNullOrWhiteSpace(rawName))
+            {
+                return layerFunction.HasValue ? FallbackRussianLayerByFunction(layerFunction.Value) : "Слой конструкции";
+            }
+
             string s = rawName.Trim();
-            if (s.Contains("Asphalt Shingle", StringComparison.OrdinalIgnoreCase)) return "Гибкая черепица (битумная)";
-            if (s.Contains("Plywood", StringComparison.OrdinalIgnoreCase)) return "Фанера влагостойкая (ОСП)";
-            if (s.Contains("Wood Joist/Rafter Layer, Batt", StringComparison.OrdinalIgnoreCase)) return "Стропильная система с утеплителем";
-            if (s.Contains("Wood Joist", StringComparison.OrdinalIgnoreCase)) return "Деревянные балки перекрытия";
-            if (s.Contains("Oak Flooring", StringComparison.OrdinalIgnoreCase)) return "Паркетная доска / ламинат";
-            if (s.Contains("Gypsum Wall Board", StringComparison.OrdinalIgnoreCase)) return "Гипсокартонный лист (ГКЛВ)";
-            if (s.Contains("Metal Stud Layer", StringComparison.OrdinalIgnoreCase)) return "Металлический каркас с утеплителем";
-            if (s.Contains("Concrete", StringComparison.OrdinalIgnoreCase)) return "Бетонная плита основания";
-            return s;
+
+            // Игнорируем стандартные заглушки Revit и переводим их по функции слоя
+            if (s.Equals("Default", StringComparison.OrdinalIgnoreCase) ||
+                s.Equals("Default Wall", StringComparison.OrdinalIgnoreCase) ||
+                s.Equals("Default Roof", StringComparison.OrdinalIgnoreCase) ||
+                s.Equals("Default Floor", StringComparison.OrdinalIgnoreCase) ||
+                s.Equals("By Category", StringComparison.OrdinalIgnoreCase) ||
+                s.Equals("По категории", StringComparison.OrdinalIgnoreCase) ||
+                s.Equals("По умолчанию", StringComparison.OrdinalIgnoreCase) ||
+                s.StartsWith("Generic", StringComparison.OrdinalIgnoreCase) ||
+                s.StartsWith("Por defecto", StringComparison.OrdinalIgnoreCase))
+            {
+                return layerFunction.HasValue ? FallbackRussianLayerByFunction(layerFunction.Value) : "Конструктивный слой";
+            }
+
+            // Если в названии уже есть кириллица — оставляем оригинальное русское наименование
+            if (Regex.IsMatch(s, @"[А-Яа-яЁё]"))
+            {
+                return s;
+            }
+
+            // Полный словарь перевода англоязычных/испаноязычных/немецких материалов Revit на русский
+            // 1. Бетон и железобетон
+            if (ContainsAny(s, "Reinforced Concrete", "Hormigón armado", "Stahlbeton")) return "Монолитный железобетон";
+            if (ContainsAny(s, "Precast Concrete", "Hormigón prefabricado")) return "Сборный железобетон";
+            if (ContainsAny(s, "Cast-in-Place", "Cast in Place", "Cast-In-Situ", "In-Situ Concrete")) return "Монолитный железобетон";
+            if (ContainsAny(s, "Lightweight Concrete", "Hormigón ligero")) return "Лёгкий бетон (керамзитобетон)";
+            if (ContainsAny(s, "Concrete Masonry", "CMU", "Bloque de hormigón", "Concrete Block")) return "Бетонные блоки (кладка)";
+            if (ContainsAny(s, "Concrete", "Hormigón", "Hormigon", "Beton")) return "Железобетон монолитный";
+            if (ContainsAny(s, "Screed", "Mortar", "Mortero", "Estrich")) return "Цементно-песчаная стяжка / раствор";
+
+            // 2. Кирпич, блоки, камень
+            if (ContainsAny(s, "Face Brick", "Soldier", "Cladding Brick", "Ladrillo cara vista")) return "Кирпич облицовочный";
+            if (ContainsAny(s, "Aerated", "AAC", "Autoclaved", "Gas Concrete", "Celular")) return "Газобетонный блок";
+            if (ContainsAny(s, "Brick", "Ladrillo", "Masonry", "Mampostería", "Mamposteria", "Ziegel")) return "Кирпичная кладка";
+            if (ContainsAny(s, "Granite", "Marble", "Travertine", "Limestone", "Stone", "Piedra", "Stein")) return "Натуральный камень / гранит";
+
+            // 3. Теплоизоляция и утеплители
+            if (ContainsAny(s, "Extruded Polystyrene", "XPS", "Poliestireno extruido")) return "Экструзионный пенополистирол (XPS)";
+            if (ContainsAny(s, "Expanded Polystyrene", "EPS", "Poliestireno expandido", "Polystyrene")) return "Пенополистирол (ППС)";
+            if (ContainsAny(s, "Rigid Insulation", "Board Insulation", "PIR", "PUR", "Polyurethane")) return "Жёсткий плитный утеплитель";
+            if (ContainsAny(s, "Mineral Wool", "Rock Wool", "Glass Wool", "Fiberglass", "Batt", "Lana mineral", "Lana de roca")) return "Минераловатный утеплитель";
+            if (ContainsAny(s, "Insulation", "Thermal", "Aislamiento", "Aislante", "Dämmung")) return "Теплоизоляционный слой (утеплитель)";
+
+            // 4. Отделка, штукатурка, гипсокартон, плитка
+            if (ContainsAny(s, "Gypsum Wall Board", "Gypsum", "Drywall", "Sheetrock", "Pladur", "Yeso laminado", "Gipskarton")) return "Гипсокартонный лист (ГКЛ)";
+            if (ContainsAny(s, "EIFS", "Exterior Insulation")) return "Фасадная штукатурная система (СФТК)";
+            if (ContainsAny(s, "Stucco", "Plaster", "Render", "Estuco", "Enlucido", "Revoco", "Yeso", "Putz")) return "Штукатурный слой";
+            if (ContainsAny(s, "Porcelain", "Ceramic", "Tile", "Azulejo", "Cerámica", "Ceramica", "Gres")) return "Керамогранитная / керамическая плитка";
+            if (ContainsAny(s, "Paint", "Coating", "Pintura", "Anstrich")) return "Окраска (акриловая / фасадная)";
+            if (ContainsAny(s, "Cladding", "Siding", "Alucobond", "Composite Panel", "Revestimiento")) return "Облицовочные фасадные панели";
+
+            // 5. Мембраны, гидро-/пароизоляция, воздушный зазор
+            if (ContainsAny(s, "Vapor Retarder", "Vapor Barrier", "Vapour", "Barrera de vapor")) return "Пароизоляционная мембрана";
+            if (ContainsAny(s, "Damp-proofing", "Dampproofing", "Waterproofing", "Impermeabiliz", "Bitumen", "EPDM", "Roofing Felt", "Membrane")) return "Гидроизоляционная мембрана";
+            if (ContainsAny(s, "Air", "Cavity", "Cámara de aire", "Camara de aire", "Luft")) return "Воздушная прослойка (вентзазор)";
+
+            // 6. Кровля, дерево, каркас, металл, стекло, грунты
+            if (ContainsAny(s, "Asphalt Shingle", "Shingle")) return "Гибкая битумная черепица";
+            if (ContainsAny(s, "Plywood", "OSB", "Sheathing", "Contrachapado")) return "Фанера влагостойкая / плита ОСП";
+            if (ContainsAny(s, "Wood Joist/Rafter Layer, Batt")) return "Стропильная система с утеплителем";
+            if (ContainsAny(s, "Wood Joist", "Rafter")) return "Деревянные балки / стропила";
+            if (ContainsAny(s, "Metal Stud", "Steel Stud")) return "Металлический каркас с утеплителем";
+            if (ContainsAny(s, "Wood Stud", "Softwood", "Lumber", "Timber", "Wood", "Madera", "Holz")) return "Деревянный каркас / брус";
+            if (ContainsAny(s, "Oak Flooring", "Hardwood", "Parquet", "Laminate", "Flooring", "Tarima")) return "Паркетная доска / ламинат";
+            if (ContainsAny(s, "Carpet", "Moqueta")) return "Ковровое покрытие";
+            if (ContainsAny(s, "Vinyl", "Linoleum", "PVC")) return "Линолеум / ПВХ-покрытие";
+            if (ContainsAny(s, "Roofing", "Cubierta")) return "Кровельное покрытие";
+            if (ContainsAny(s, "Steel", "Aluminum", "Aluminium", "Metal", "Acero", "Aluminio")) return "Металл (сталь / алюминий)";
+            if (ContainsAny(s, "Glass", "Glazing", "Vidrio", "Cristal")) return "Остекление (стеклопакет)";
+            if (ContainsAny(s, "Gravel", "Ballast", "Grava", "Crushed")) return "Гравийно-щебёночный слой";
+            if (ContainsAny(s, "Sand", "Arena")) return "Песчаная подготовка";
+            if (ContainsAny(s, "Earth", "Soil", "Tierra")) return "Уплотнённый грунт";
+
+            // Если латинское название не распознано словарём — не оставляем английский текст,
+            // подставляем корректное русское наименование по функции слоя!
+            return layerFunction.HasValue ? FallbackRussianLayerByFunction(layerFunction.Value) : "Конструктивный слой";
+        }
+
+        private static bool ContainsAny(string text, params string[] terms)
+        {
+            foreach (string term in terms)
+            {
+                if (text.Contains(term, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
         }
 
         // =========================================================================
@@ -973,7 +1638,7 @@ namespace RevitViewPlacer
                 Parameter? fontParam = newType.get_Parameter(BuiltInParameter.TEXT_FONT);
                 if (fontParam is { IsReadOnly: false })
                 {
-                    fontParam.Set("ISOCPEUR");
+                    fontParam.Set(SectionGostSettings.Load().GostFontName);
                 }
 
                 Parameter? boldParam = newType.get_Parameter(BuiltInParameter.TEXT_STYLE_BOLD);

@@ -1021,8 +1021,10 @@ namespace RevitViewPlacer
             BoundingBoxXYZ buildingBox,
             double baseZ,
             CurveLoop buildingLoop,
+            CurveLoop curbInnerLoop,
             CurveLoop blindAreaLoop,
             CurveLoop roadLoop,
+            CurveLoop roadOuterCurbLoop,
             CurveLoop siteBoundaryLoop,
             SiteMaterials materials,
             BuildingDoorRoomAnalysis analysis,
@@ -1066,12 +1068,9 @@ namespace RevitViewPlacer
                 "ГП_3D: Газон и озеленение территории (+15000 мм)",
                 "ГП-ГАЗ");
 
-            CurveLoop curbInnerLoop = CurveLoop.CreateViaOffset(
-                buildingLoop,
-                (BlindAreaOffsetMm - CurbWidthMm) * MmToFeet,
-                XYZ.BasisZ);
-
             // 2. 3D-дорожное полотно: кольцевой проезд вокруг здания (если не удален в редакторе)
+            // Используем предварительно проверенные строго вложенные кольца curbInnerLoop / blindAreaLoop / roadLoop / roadOuterCurbLoop,
+            // чтобы избежать ошибки CurveLoop.CreateViaOffset на сложных Г/П-образных контурах здания!
             if (hasRoad)
             {
                 CurveLoop roadOutZ = ShiftLoopZ(roadLoop, baseZ - (450.0 * MmToFeet));
@@ -1086,11 +1085,6 @@ namespace RevitViewPlacer
                     materials.AsphaltMaterialId,
                     "ГП_3D: Кольцевой проезд и автодорога — асфальт (+6000 мм)",
                     "ГП-ДОР");
-
-                CurveLoop roadOuterCurbLoop = CurveLoop.CreateViaOffset(
-                    buildingLoop,
-                    (RoadOffsetMm + CurbWidthMm) * MmToFeet,
-                    XYZ.BasisZ);
 
                 CurveLoop outerCurbOut = ShiftLoopZ(roadOuterCurbLoop, baseZ - (400.0 * MmToFeet));
                 CurveLoop outerCurbIn = ShiftLoopZ(roadLoop, baseZ - (400.0 * MmToFeet));

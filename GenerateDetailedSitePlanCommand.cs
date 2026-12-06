@@ -136,7 +136,19 @@ namespace RevitViewPlacer
             catch (Exception ex)
             {
                 message = ex.Message;
-                TaskDialog.Show("Ошибка генерации 3D-генплана", $"Произошла ошибка:\n{ex.Message}");
+                string logPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "RevitViewPlacer_SitePlanError.log");
+                try
+                {
+                    System.IO.File.WriteAllText(logPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}]\n{ex}\n");
+                }
+                catch { }
+
+                string siteFrame = ex.TargetSite != null
+                    ? $"{ex.TargetSite.DeclaringType?.Name}.{ex.TargetSite.Name}"
+                    : ex.GetType().Name;
+                TaskDialog.Show(
+                    "Ошибка генерации 3D-генплана",
+                    $"Произошла ошибка ({siteFrame}):\n{ex.Message}\n\nПодробный лог сохранён: {logPath}");
                 return Result.Failed;
             }
         }
@@ -213,7 +225,8 @@ namespace RevitViewPlacer
 
             List<Wall> exteriorWalls = CollectFirstFloorExteriorWalls(doc, firstLevel);
             BoundingBoxXYZ buildingBox = ComputeBuildingBoundingBox(exteriorWalls, firstLevel.Elevation);
-            CurveLoop buildingLoop = BuildClosedBuildingFootprint(exteriorWalls, buildingBox, firstLevel.Elevation);
+            CurveLoop buildingLoop = BuildClosedBuildingFootprint(doc, exteriorWalls, buildingBox, firstLevel.Elevation);
+            buildingBox = UpdateBoundingBoxFromLoop(buildingLoop, buildingBox);
             return (buildingLoop, buildingBox);
         }
 
@@ -251,32 +264,30 @@ namespace RevitViewPlacer
             double baseZ = firstLevel.Elevation;
             s_currentSiteBaseZ = baseZ;
 
-            // 2. Формирование контура здания и смещенных зон благоустройства (CurveLoop.CreateViaOffset)
-            CurveLoop buildingLoop = BuildClosedBuildingFootprint(exteriorWalls, buildingBox, baseZ);
+            // 2. Формирование реального контура здания и смещенных зон благоустройства (с безопасным offset для сложных Г/П-контуров)
+            CurveLoop buildingLoop = BuildClosedBuildingFootprint(doc, exteriorWalls, buildingBox, baseZ);
             if (!buildingLoop.IsCounterclockwise(XYZ.BasisZ))
             {
                 buildingLoop.Flip();
             }
+            buildingBox = UpdateBoundingBoxFromLoop(buildingLoop, buildingBox);
 
-            CurveLoop curbInnerLoop = CurveLoop.CreateViaOffset(
-                buildingLoop,
-                (BlindAreaOffsetMm - CurbWidthMm) * MmToFeet,
-                XYZ.BasisZ);
+            buildingWidthM = UnitUtils.ConvertFromInternalUnits(
+                buildingBox.Max.X - buildingBox.Min.X,
+                UnitTypeId.Meters);
+            buildingLengthM = UnitUtils.ConvertFromInternalUnits(
+                buildingBox.Max.Y - buildingBox.Min.Y,
+                UnitTypeId.Meters);
 
-            CurveLoop blindAreaLoop = CurveLoop.CreateViaOffset(
-                buildingLoop,
-                BlindAreaOffsetMm * MmToFeet,
-                XYZ.BasisZ);
-
-            CurveLoop roadLoop = CurveLoop.CreateViaOffset(
-                buildingLoop,
-                RoadOffsetMm * MmToFeet,
-                XYZ.BasisZ);
-
-            CurveLoop roadOuterCurbLoop = CurveLoop.CreateViaOffset(
-                buildingLoop,
-                (RoadOffsetMm + CurbWidthMm) * MmToFeet,
-                XYZ.BasisZ);
+            (CurveLoop curbInnerLoop, CurveLoop blindAreaLoop, CurveLoop roadLoop, CurveLoop roadOuterCurbLoop) =
+                BuildSafeNestedSiteRings(
+                    buildingLoop,
+                    (BlindAreaOffsetMm - CurbWidthMm) * MmToFeet,
+                    BlindAreaOffsetMm * MmToFeet,
+                    RoadOffsetMm * MmToFeet,
+                    (RoadOffsetMm + CurbWidthMm) * MmToFeet,
+                    buildingBox,
+                    baseZ);
 
             // 3. Создаем цветные 3D-материалы со сплошной заливкой для покрытий, озеленения и МАФ (с учетом настроек редактора)
             SiteMaterials materials = CreateOrUpdateSiteMaterials(doc, editorConfig);
@@ -332,7 +343,10 @@ namespace RevitViewPlacer
                         bldgCenter.Y + (p.Y / 0.3048),
                         baseZ))
                     .ToList();
-                siteBoundaryLoop = BuildLoopFromPoints(bPts, baseZ);
+                CurveLoop customBoundary = BuildLoopFromPoints(bPts, baseZ);
+                siteBoundaryLoop = !customBoundary.IsOpen() && ValidateSingleLoopGeometry(customBoundary)
+                    ? customBoundary
+                    : BuildSiteBoundaryLoop(buildingBox, baseZ, effectiveShape, effectiveStyle, rng);
             }
             else
             {
@@ -730,8 +744,10 @@ namespace RevitViewPlacer
                     buildingBox,
                     baseZ,
                     buildingLoop,
+                    curbInnerLoop,
                     blindAreaLoop,
                     roadLoop,
+                    roadOuterCurbLoop,
                     siteBoundaryLoop,
                     materials,
                     analysis,
@@ -2443,7 +2459,7 @@ namespace RevitViewPlacer
                 .ToList();
 
             List<Wall> exteriorFirstFloor = allWalls
-                .Where(w => w.WallType?.Function == WallFunction.Exterior
+                .Where(w => (w.WallType?.Function == WallFunction.Exterior || w.WallType?.Kind == WallKind.Curtain)
                             && (w.LevelId == firstLevel.Id || IsWallAtLevelElevation(doc, w, firstLevel.Elevation)))
                 .ToList();
 
@@ -2525,17 +2541,588 @@ namespace RevitViewPlacer
             };
         }
 
+        /// <summary>
+        /// Извлекает РЕАЛЬНЫЙ замкнутый наружный 2D-контур здания (не прямоугольный BoundingBox!)
+        /// путём геометрического 2D-объединения (BooleanOperationsUtils.Union) плит 1-го этажа и наружных стен/витражей.
+        /// Если модель не содержит перекрытий 1 этажа — строит точный внешний контур по стенам и их оболочке.
+        /// </summary>
         private static CurveLoop BuildClosedBuildingFootprint(
+            Document doc,
             List<Wall> exteriorWalls,
             BoundingBoxXYZ buildingBox,
             double planeZ)
         {
+            try
+            {
+                List<Solid> footprintSolids = [];
+                double extHeightFt = 1.0; // условная высота экструзии 1 фут для точного 2D-объединения в плоскости planeZ
+
+                // 1. Собираем плиты перекрытия 1-го этажа (исключая плиты генплана ГП_ и DirectShape)
+                Options coarseOpt = new Options
+                {
+                    ComputeReferences = false,
+                    DetailLevel = ViewDetailLevel.Coarse
+                };
+
+                double levelBandFt = 1200.0 * MmToFeet;
+                foreach (Floor floor in new FilteredElementCollector(doc)
+                    .OfCategory(BuiltInCategory.OST_Floors)
+                    .WhereElementIsNotElementType()
+                    .OfType<Floor>())
+                {
+                    if (SheetLayoutEngine.IsSitePlanElement(doc, floor)) continue;
+                    string fn = floor.Name ?? string.Empty;
+                    string tn = doc.GetElement(floor.GetTypeId())?.Name ?? string.Empty;
+                    if (fn.StartsWith("ГП_", StringComparison.OrdinalIgnoreCase) ||
+                        tn.StartsWith("ГП_", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    BoundingBoxXYZ? fbb = floor.get_BoundingBox(null);
+                    if (fbb == null) continue;
+                    if (fbb.Max.Z < planeZ - levelBandFt || fbb.Min.Z > planeZ + levelBandFt) continue;
+
+                    GeometryElement? geom = floor.get_Geometry(coarseOpt);
+                    if (geom == null) continue;
+
+                    foreach (GeometryObject go in geom)
+                    {
+                        if (go is not Solid solid || solid.Volume < 0.01) continue;
+                        foreach (Face face in solid.Faces)
+                        {
+                            if (face is not PlanarFace pf || pf.FaceNormal.Z < 0.92) continue;
+
+                            CurveLoop? outerLoop = pf.GetEdgesAsCurveLoops()
+                                .OrderByDescending(l => EstimateFlatLoopAreaFt2(l))
+                                .FirstOrDefault();
+                            if (outerLoop == null) continue;
+
+                            CurveLoop? flatLoop = FlattenAndCleanCurveLoop(outerLoop, planeZ, minSegFt: 40.0 * MmToFeet);
+                            if (flatLoop == null) continue;
+
+                            try
+                            {
+                                Solid ext = GeometryCreationUtilities.CreateExtrusionGeometry([flatLoop], XYZ.BasisZ, extHeightFt);
+                                if (ext != null && ext.Volume > 0.01)
+                                {
+                                    footprintSolids.Add(ext);
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+
+                // 2. Добавляем наружные стены и витражи 1-го этажа (с небольшим удлинением стыков для герметичного слияния углов)
+                double minWallHalfW = 180.0 * MmToFeet;
+                double endCapExtend = 100.0 * MmToFeet;
+                foreach (Wall wall in exteriorWalls)
+                {
+                    if (wall.Location is not LocationCurve { Curve: Curve wc }) continue;
+                    IList<XYZ> pts = wc is Line
+                        ? [wc.GetEndPoint(0), wc.GetEndPoint(1)]
+                        : wc.Tessellate();
+                    if (pts.Count < 2) continue;
+
+                    double halfW = Math.Max(wall.Width * 0.5, minWallHalfW);
+                    for (int i = 0; i < pts.Count - 1; i++)
+                    {
+                        XYZ a = new XYZ(pts[i].X, pts[i].Y, planeZ);
+                        XYZ b = new XYZ(pts[i + 1].X, pts[i + 1].Y, planeZ);
+                        XYZ seg = b - a;
+                        double len = seg.GetLength();
+                        if (len < 30.0 * MmToFeet) continue;
+
+                        XYZ dir = seg / len;
+                        XYZ perp = new XYZ(-dir.Y, dir.X, 0.0);
+                        XYZ aExt = a - (dir * endCapExtend);
+                        XYZ bExt = b + (dir * endCapExtend);
+
+                        XYZ c0 = aExt - (perp * halfW);
+                        XYZ c1 = bExt - (perp * halfW);
+                        XYZ c2 = bExt + (perp * halfW);
+                        XYZ c3 = aExt + (perp * halfW);
+
+                        try
+                        {
+                            CurveLoop quad = BuildLoopFromPoints([c0, c1, c2, c3], planeZ);
+                            if (!quad.IsCounterclockwise(XYZ.BasisZ)) quad.Flip();
+                            Solid ext = GeometryCreationUtilities.CreateExtrusionGeometry([quad], XYZ.BasisZ, extHeightFt);
+                            if (ext != null && ext.Volume > 0.001)
+                            {
+                                footprintSolids.Add(ext);
+                            }
+                        }
+                        catch { }
+                    }
+                }
+
+                // 3. Выполняем точное 2D-объединение всех элементов в единый наружный силуэт здания
+                if (footprintSolids.Count > 0)
+                {
+                    List<Solid> mergedComponents = MergeFootprintSolids(footprintSolids);
+                    CurveLoop? bestOuterLoop = null;
+                    double bestAreaFt2 = 0.0;
+
+                    foreach (Solid comp in mergedComponents)
+                    {
+                        foreach (Face face in comp.Faces)
+                        {
+                            if (face is not PlanarFace pf || pf.FaceNormal.Z < 0.95) continue;
+                            foreach (CurveLoop loop in pf.GetEdgesAsCurveLoops())
+                            {
+                                double area = EstimateFlatLoopAreaFt2(loop);
+                                if (area > bestAreaFt2)
+                                {
+                                    CurveLoop? clean = null;
+                                    foreach (double minSegMm in new[] { 15.0, 45.0, 90.0 })
+                                    {
+                                        CurveLoop? candidate = FlattenAndCleanCurveLoop(loop, planeZ, minSegFt: minSegMm * MmToFeet);
+                                        if (candidate != null && !candidate.IsOpen() && ValidateSingleLoopGeometry(candidate))
+                                        {
+                                            clean = candidate;
+                                            break;
+                                        }
+                                    }
+
+                                    if (clean != null)
+                                    {
+                                        bestAreaFt2 = area;
+                                        bestOuterLoop = clean;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (bestOuterLoop != null && bestAreaFt2 > 50.0)
+                    {
+                        if (!bestOuterLoop.IsCounterclockwise(XYZ.BasisZ))
+                        {
+                            bestOuterLoop.Flip();
+                        }
+                        return bestOuterLoop;
+                    }
+                }
+            }
+            catch
+            {
+                // Переходим к резервному прямоугольному контуру ниже только при аварийной геометрии
+            }
+
             return CreateRectangleLoop(
                 buildingBox.Min.X,
                 buildingBox.Min.Y,
                 buildingBox.Max.X,
                 buildingBox.Max.Y,
                 planeZ);
+        }
+
+        private static List<Solid> MergeFootprintSolids(List<Solid> pieces)
+        {
+            // Сначала сортируем по объёму (крупные плиты первыми — быстрее и стабильнее BooleanUnion)
+            List<Solid> sorted = pieces.OrderByDescending(s => s.Volume).ToList();
+            List<Solid> components = [];
+
+            foreach (Solid piece in sorted)
+            {
+                bool merged = false;
+                for (int i = 0; i < components.Count; i++)
+                {
+                    try
+                    {
+                        Solid u = BooleanOperationsUtils.ExecuteBooleanOperation(components[i], piece, BooleanOperationsType.Union);
+                        if (u != null && u.Volume > 0.001)
+                        {
+                            components[i] = u;
+                            merged = true;
+                            break;
+                        }
+                    }
+                    catch { }
+                }
+                if (!merged) components.Add(piece);
+            }
+
+            // Повторный проход объединения компонент, если соединяющая стена связала две части
+            bool changed = true;
+            int guard = 0;
+            while (changed && components.Count > 1 && guard++ < 8)
+            {
+                changed = false;
+                for (int i = 0; i < components.Count && !changed; i++)
+                {
+                    for (int j = i + 1; j < components.Count; j++)
+                    {
+                        try
+                        {
+                            Solid u = BooleanOperationsUtils.ExecuteBooleanOperation(components[i], components[j], BooleanOperationsType.Union);
+                            if (u != null && u.Volume > 0.001)
+                            {
+                                components[i] = u;
+                                components.RemoveAt(j);
+                                changed = true;
+                                break;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+
+            return components;
+        }
+
+        private static double EstimateFlatLoopAreaFt2(CurveLoop loop)
+        {
+            List<XYZ> pts = ExtractFlatLoopPoints(loop, 0.0);
+            if (pts.Count < 3) return 0.0;
+            double sum = 0.0;
+            for (int i = 0; i < pts.Count; i++)
+            {
+                XYZ a = pts[i];
+                XYZ b = pts[(i + 1) % pts.Count];
+                sum += (a.X * b.Y) - (b.X * a.Y);
+            }
+            return Math.Abs(sum) * 0.5;
+        }
+
+        private static List<XYZ> ExtractFlatLoopPoints(CurveLoop loop, double planeZ)
+        {
+            List<XYZ> pts = [];
+            foreach (Curve c in loop)
+            {
+                if (c is Line)
+                {
+                    XYZ p = c.GetEndPoint(0);
+                    pts.Add(new XYZ(p.X, p.Y, planeZ));
+                }
+                else
+                {
+                    IList<XYZ> tess = c.Tessellate();
+                    for (int i = 0; i < tess.Count - 1; i++)
+                    {
+                        pts.Add(new XYZ(tess[i].X, tess[i].Y, planeZ));
+                    }
+                }
+            }
+            return pts;
+        }
+
+        private static CurveLoop? FlattenAndCleanCurveLoop(CurveLoop rawLoop, double planeZ, double minSegFt)
+        {
+            List<XYZ> pts = ExtractFlatLoopPoints(rawLoop, planeZ);
+            if (pts.Count < 3) return null;
+
+            // 1. Убираем подряд идущие совпадающие и слишком короткие сегменты
+            List<XYZ> dedup = [];
+            foreach (XYZ p in pts)
+            {
+                if (dedup.Count == 0 || dedup[^1].DistanceTo(p) >= minSegFt)
+                {
+                    dedup.Add(p);
+                }
+            }
+            while (dedup.Count > 2 && dedup[^1].DistanceTo(dedup[0]) < minSegFt)
+            {
+                dedup.RemoveAt(dedup.Count - 1);
+            }
+            if (dedup.Count < 3) return null;
+
+            // 2. Упрощаем только строго коллинеарные участки (угол < ~1°), проверяя отсутствие самопересечений
+            bool removedAny = true;
+            int iter = 0;
+            while (removedAny && dedup.Count > 3 && iter++ < 15)
+            {
+                removedAny = false;
+                for (int i = 0; i < dedup.Count; i++)
+                {
+                    XYZ prev = dedup[(i - 1 + dedup.Count) % dedup.Count];
+                    XYZ curr = dedup[i];
+                    XYZ next = dedup[(i + 1) % dedup.Count];
+
+                    XYZ v1 = curr - prev;
+                    XYZ v2 = next - curr;
+                    double l1 = v1.GetLength();
+                    double l2 = v2.GetLength();
+                    if (l1 < 1e-4 || l2 < 1e-4)
+                    {
+                        dedup.RemoveAt(i);
+                        removedAny = true;
+                        break;
+                    }
+
+                    double dot = (v1 / l1).DotProduct(v2 / l2);
+                    if (dot > 0.99985)
+                    {
+                        dedup.RemoveAt(i);
+                        removedAny = true;
+                        break;
+                    }
+                }
+            }
+
+            if (dedup.Count < 3 || !IsSimpleNonSelfIntersectingPolygon(dedup)) return null;
+
+            // 3. Строим замкнутый CCW CurveLoop
+            double signedArea = 0.0;
+            for (int i = 0; i < dedup.Count; i++)
+            {
+                XYZ a = dedup[i];
+                XYZ b = dedup[(i + 1) % dedup.Count];
+                signedArea += (a.X * b.Y) - (b.X * a.Y);
+            }
+            if (signedArea < 0.0) dedup.Reverse();
+
+            try
+            {
+                CurveLoop res = new CurveLoop();
+                for (int i = 0; i < dedup.Count; i++)
+                {
+                    XYZ a = dedup[i];
+                    XYZ b = dedup[(i + 1) % dedup.Count];
+                    if (a.DistanceTo(b) < 0.01) return null;
+                    res.Append(Line.CreateBound(a, b));
+                }
+                return res.IsOpen() ? null : res;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static bool IsSimpleNonSelfIntersectingPolygon(List<XYZ> pts)
+        {
+            int n = pts.Count;
+            if (n < 3) return false;
+
+            const double minLen = 0.008; // ~2.5 мм, строго > Revit ShortCurveTolerance
+            for (int i = 0; i < n; i++)
+            {
+                if (pts[i].DistanceTo(pts[(i + 1) % n]) < minLen) return false;
+            }
+
+            for (int i = 0; i < n; i++)
+            {
+                XYZ a1 = pts[i];
+                XYZ a2 = pts[(i + 1) % n];
+
+                for (int j = i + 2; j < n; j++)
+                {
+                    if (i == 0 && j == n - 1) continue; // смежные ребра
+                    XYZ b1 = pts[j];
+                    XYZ b2 = pts[(j + 1) % n];
+                    if (SegmentsIntersectOrTouch2D(a1, a2, b1, b2)) return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool SegmentsIntersectOrTouch2D(XYZ a1, XYZ a2, XYZ b1, XYZ b2)
+        {
+            const double eps = 0.004; // ~1.2 мм
+            double minAx = Math.Min(a1.X, a2.X) - eps, maxAx = Math.Max(a1.X, a2.X) + eps;
+            double minAy = Math.Min(a1.Y, a2.Y) - eps, maxAy = Math.Max(a1.Y, a2.Y) + eps;
+            double minBx = Math.Min(b1.X, b2.X) - eps, maxBx = Math.Max(b1.X, b2.X) + eps;
+            double minBy = Math.Min(b1.Y, b2.Y) - eps, maxBy = Math.Max(b1.Y, b2.Y) + eps;
+            if (maxAx < minBx || maxBx < minAx || maxAy < minBy || maxBy < minAy) return false;
+
+            static double Cross2D(XYZ o, XYZ p, XYZ q) => ((p.X - o.X) * (q.Y - o.Y)) - ((p.Y - o.Y) * (q.X - o.X));
+            double d1 = Cross2D(a1, a2, b1);
+            double d2 = Cross2D(a1, a2, b2);
+            double d3 = Cross2D(b1, b2, a1);
+            double d4 = Cross2D(b1, b2, a2);
+
+            if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) &&
+                ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0)))
+            {
+                return true;
+            }
+
+            if (Math.Abs(d1) < 1e-5 && PointOnSegment2D(a1, a2, b1, eps)) return true;
+            if (Math.Abs(d2) < 1e-5 && PointOnSegment2D(a1, a2, b2, eps)) return true;
+            if (Math.Abs(d3) < 1e-5 && PointOnSegment2D(b1, b2, a1, eps)) return true;
+            if (Math.Abs(d4) < 1e-5 && PointOnSegment2D(b1, b2, a2, eps)) return true;
+
+            // Также отсекаем почти соприкасающиеся несмежные ребра (< 2.5 мм), чтобы эскиз FilledRegion не конфликтовал в ядре Revit
+            const double minClearance = 0.008;
+            if (DistancePointToSegment2D(b1, a1, a2) < minClearance) return true;
+            if (DistancePointToSegment2D(b2, a1, a2) < minClearance) return true;
+            if (DistancePointToSegment2D(a1, b1, b2) < minClearance) return true;
+            if (DistancePointToSegment2D(a2, b1, b2) < minClearance) return true;
+            return false;
+        }
+
+        private static double DistancePointToSegment2D(XYZ p, XYZ a, XYZ b)
+        {
+            double dx = b.X - a.X;
+            double dy = b.Y - a.Y;
+            double lenSq = (dx * dx) + (dy * dy);
+            if (lenSq < 1e-12)
+            {
+                double ox = p.X - a.X;
+                double oy = p.Y - a.Y;
+                return Math.Sqrt((ox * ox) + (oy * oy));
+            }
+            double t = (((p.X - a.X) * dx) + ((p.Y - a.Y) * dy)) / lenSq;
+            t = Math.Clamp(t, 0.0, 1.0);
+            double projX = a.X + (t * dx);
+            double projY = a.Y + (t * dy);
+            double rx = p.X - projX;
+            double ry = p.Y - projY;
+            return Math.Sqrt((rx * rx) + (ry * ry));
+        }
+
+        private static bool PointOnSegment2D(XYZ a, XYZ b, XYZ p, double eps)
+        {
+            return p.X >= Math.Min(a.X, b.X) - eps && p.X <= Math.Max(a.X, b.X) + eps &&
+                   p.Y >= Math.Min(a.Y, b.Y) - eps && p.Y <= Math.Max(a.Y, b.Y) + eps;
+        }
+
+        private static bool ValidateSingleLoopGeometry(CurveLoop loop)
+        {
+            try
+            {
+                if (loop.IsOpen()) return false;
+                List<XYZ> pts = ExtractFlatLoopPoints(loop, 0.0);
+                if (!IsSimpleNonSelfIntersectingPolygon(pts)) return false;
+                Solid? s = GeometryCreationUtilities.CreateExtrusionGeometry([loop], XYZ.BasisZ, 0.5);
+                return s != null && s.Volume > 0.01;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool ValidateRingPairGeometry(CurveLoop outerCcw, CurveLoop innerCcw)
+        {
+            try
+            {
+                CurveLoop o = CurveLoop.CreateViaCopy(outerCcw);
+                if (!o.IsCounterclockwise(XYZ.BasisZ)) o.Flip();
+                CurveLoop i = CurveLoop.CreateViaCopy(innerCcw);
+                if (i.IsCounterclockwise(XYZ.BasisZ)) i.Flip();
+
+                Solid? s = GeometryCreationUtilities.CreateExtrusionGeometry([o, i], XYZ.BasisZ, 0.5);
+                return s != null && s.Volume > 0.01;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Строит 4 строго вложенных непересекающихся кольца вокруг здания (отмостка, бордюр, проезд, внешний бордюр)
+        /// от ЕДИНОЙ базовой оболочки с синхронной геометрической проверкой каждой пары колец,
+        /// чтобы исключить ошибку Revit «An internal error has occurred» при Floor.Create и Extrusion!
+        /// </summary>
+        private static (CurveLoop CurbInner, CurveLoop BlindArea, CurveLoop Road, CurveLoop RoadOuter) BuildSafeNestedSiteRings(
+            CurveLoop buildingLoop,
+            double curbInnerOffFt,
+            double blindOffFt,
+            double roadOffFt,
+            double roadOuterOffFt,
+            BoundingBoxXYZ fallbackBox,
+            double planeZ)
+        {
+            List<CurveLoop> baseCandidates = [];
+            baseCandidates.Add(buildingLoop);
+
+            CurveLoop? hull = BuildConvexHullLoop(buildingLoop, planeZ);
+            if (hull != null) baseCandidates.Add(hull);
+
+            baseCandidates.Add(CreateRectangleLoop(
+                fallbackBox.Min.X, fallbackBox.Min.Y,
+                fallbackBox.Max.X, fallbackBox.Max.Y, planeZ));
+
+            foreach (CurveLoop baseLoop in baseCandidates)
+            {
+                try
+                {
+                    CurveLoop c1 = CurveLoop.CreateViaOffset(baseLoop, curbInnerOffFt, XYZ.BasisZ);
+                    CurveLoop c2 = CurveLoop.CreateViaOffset(baseLoop, blindOffFt, XYZ.BasisZ);
+                    CurveLoop c3 = CurveLoop.CreateViaOffset(baseLoop, roadOffFt, XYZ.BasisZ);
+                    CurveLoop c4 = CurveLoop.CreateViaOffset(baseLoop, roadOuterOffFt, XYZ.BasisZ);
+
+                    if (!c1.IsCounterclockwise(XYZ.BasisZ)) c1.Flip();
+                    if (!c2.IsCounterclockwise(XYZ.BasisZ)) c2.Flip();
+                    if (!c3.IsCounterclockwise(XYZ.BasisZ)) c3.Flip();
+                    if (!c4.IsCounterclockwise(XYZ.BasisZ)) c4.Flip();
+
+                    if (ValidateSingleLoopGeometry(c1) &&
+                        ValidateSingleLoopGeometry(c2) &&
+                        ValidateSingleLoopGeometry(c3) &&
+                        ValidateSingleLoopGeometry(c4) &&
+                        ValidateRingPairGeometry(c1, buildingLoop) &&
+                        ValidateRingPairGeometry(c2, buildingLoop) &&
+                        ValidateRingPairGeometry(c2, c1) &&
+                        ValidateRingPairGeometry(c3, c2) &&
+                        ValidateRingPairGeometry(c4, c3))
+                    {
+                        return (c1, c2, c3, c4);
+                    }
+                }
+                catch { }
+            }
+
+            // Гарантированный резерв по прямоугольному габариту (на случай сверхсложных кривых)
+            CurveLoop r1 = CreateRectangleLoop(fallbackBox.Min.X - curbInnerOffFt, fallbackBox.Min.Y - curbInnerOffFt, fallbackBox.Max.X + curbInnerOffFt, fallbackBox.Max.Y + curbInnerOffFt, planeZ);
+            CurveLoop r2 = CreateRectangleLoop(fallbackBox.Min.X - blindOffFt, fallbackBox.Min.Y - blindOffFt, fallbackBox.Max.X + blindOffFt, fallbackBox.Max.Y + blindOffFt, planeZ);
+            CurveLoop r3 = CreateRectangleLoop(fallbackBox.Min.X - roadOffFt, fallbackBox.Min.Y - roadOffFt, fallbackBox.Max.X + roadOffFt, fallbackBox.Max.Y + roadOffFt, planeZ);
+            CurveLoop r4 = CreateRectangleLoop(fallbackBox.Min.X - roadOuterOffFt, fallbackBox.Min.Y - roadOuterOffFt, fallbackBox.Max.X + roadOuterOffFt, fallbackBox.Max.Y + roadOuterOffFt, planeZ);
+            return (r1, r2, r3, r4);
+        }
+
+        private static BoundingBoxXYZ UpdateBoundingBoxFromLoop(CurveLoop loop, BoundingBoxXYZ originalBox)
+        {
+            List<XYZ> pts = ExtractFlatLoopPoints(loop, originalBox.Min.Z);
+            if (pts.Count < 3) return originalBox;
+
+            double minX = pts.Min(p => p.X);
+            double minY = pts.Min(p => p.Y);
+            double maxX = pts.Max(p => p.X);
+            double maxY = pts.Max(p => p.Y);
+
+            return new BoundingBoxXYZ
+            {
+                Min = new XYZ(minX, minY, originalBox.Min.Z),
+                Max = new XYZ(maxX, maxY, originalBox.Max.Z)
+            };
+        }
+
+        private static CurveLoop? BuildConvexHullLoop(CurveLoop source, double planeZ)
+        {
+            List<XYZ> pts = ExtractFlatLoopPoints(source, planeZ)
+                .OrderBy(p => p.X)
+                .ThenBy(p => p.Y)
+                .ToList();
+            if (pts.Count < 3) return null;
+
+            static double Cross(XYZ o, XYZ a, XYZ b) => ((a.X - o.X) * (b.Y - o.Y)) - ((a.Y - o.Y) * (b.X - o.X));
+
+            List<XYZ> lower = [];
+            foreach (XYZ p in pts)
+            {
+                while (lower.Count >= 2 && Cross(lower[^2], lower[^1], p) <= 1e-6) lower.RemoveAt(lower.Count - 1);
+                lower.Add(p);
+            }
+            List<XYZ> upper = [];
+            for (int i = pts.Count - 1; i >= 0; i--)
+            {
+                XYZ p = pts[i];
+                while (upper.Count >= 2 && Cross(upper[^2], upper[^1], p) <= 1e-6) upper.RemoveAt(upper.Count - 1);
+                upper.Add(p);
+            }
+
+            lower.RemoveAt(lower.Count - 1);
+            upper.RemoveAt(upper.Count - 1);
+            lower.AddRange(upper);
+            if (lower.Count < 3) return null;
+
+            return BuildLoopFromPoints(lower, planeZ);
         }
 
         private static List<XYZ> GetLoopVertices(CurveLoop loop)
@@ -2714,7 +3301,8 @@ namespace RevitViewPlacer
             {
                 try
                 {
-                    Plane plane = Plane.CreateByNormalAndOrigin(XYZ.BasisZ, XYZ.Zero);
+                    double z = view.GenLevel?.Elevation ?? 0.0;
+                    Plane plane = Plane.CreateByNormalAndOrigin(XYZ.BasisZ, new XYZ(0.0, 0.0, z));
                     SketchPlane sp = SketchPlane.Create(doc, plane);
                     view.SketchPlane = sp;
                 }
@@ -2829,6 +3417,10 @@ namespace RevitViewPlacer
                 catch { }
             }
 
+            double viewZ = view.GenLevel?.Elevation ?? baseZ;
+            CurveLoop viewBuildingLoop = ShiftLoopZ(buildingLoop, viewZ);
+            double minSketchCurveFt = Math.Max(doc.Application.ShortCurveTolerance * 4.0, 12.0 * MmToFeet);
+
             if (whiteFootprint)
             {
                 // 2. Создаем 3D белую плашку контура здания на отметке -65 мм (выше газона и площадок, чтобы в плане ГП-1 контур был 100% белым),
@@ -2853,23 +3445,39 @@ namespace RevitViewPlacer
                 }
                 catch { }
 
-                // 3. Дополнительно создаем маскирующую белую заливку контура здания (Masking Solid White FilledRegion):
+                // 3. Дополнительно создаем маскирующую белую заливку контура здания (Masking Solid White FilledRegion),
+                // строго предварительно проверив геометрию контура и плоскость вида (в SubTransaction, чтобы исключить отложенный сбой эскиза):
                 ElementId whiteRegionTypeId = GetOrCreateWhiteBuildingRegionType(doc);
-                if (whiteRegionTypeId != ElementId.InvalidElementId)
+                if (whiteRegionTypeId != ElementId.InvalidElementId &&
+                    ValidateSingleLoopGeometry(viewBuildingLoop) &&
+                    viewBuildingLoop.All(c => c.Length >= minSketchCurveFt))
                 {
-                    try
+                    using (SubTransaction st = new SubTransaction(doc))
                     {
-                        FilledRegion.Create(doc, whiteRegionTypeId, view.Id, [buildingLoop]);
+                        try
+                        {
+                            st.Start();
+                            FilledRegion.Create(doc, whiteRegionTypeId, view.Id, [viewBuildingLoop]);
+                            st.Commit();
+                        }
+                        catch
+                        {
+                            if (st.GetStatus() == TransactionStatus.Started)
+                            {
+                                st.RollBack();
+                            }
+                        }
                     }
-                    catch { }
                 }
             }
 
             // 4. Обводим контур здания четкой черной контурной линией 0.7 мм по ГОСТ 21.508:
             EnsureViewSketchPlane(doc, view);
             GraphicsStyle? wideLineStyle = GetWideLineStyle(doc);
-            foreach (Curve curve in buildingLoop)
+            double minDetailCurveFt = Math.Max(doc.Application.ShortCurveTolerance * 2.0, 5.0 * MmToFeet);
+            foreach (Curve curve in viewBuildingLoop)
             {
+                if (curve.Length < minDetailCurveFt) continue;
                 try
                 {
                     DetailCurve dc = doc.Create.NewDetailCurve(view, curve);
@@ -2881,8 +3489,8 @@ namespace RevitViewPlacer
                 catch { }
             }
 
-            // 5. По ГОСТ 21.508 ставим номер здания ("1") в центре
-            XYZ center = ComputeLoopCenter(buildingLoop);
+            // 5. По ГОСТ 21.508 ставим номер здания ("1") в геометрическом центре внутри контура
+            XYZ center = ComputeLoopInteriorPoint(buildingLoop, viewZ);
             RegisterPlanMarker(center, 1);
         }
 
@@ -2977,19 +3585,105 @@ namespace RevitViewPlacer
             return new XYZ((minX + maxX) / 2.0, (minY + maxY) / 2.0, minZ);
         }
 
-        private static CurveLoop BuildLoopFromPoints(List<XYZ> pts, double baseZ)
+        private static XYZ ComputeLoopInteriorPoint(CurveLoop loop, double z)
         {
-            CurveLoop loop = new CurveLoop();
+            List<XYZ> pts = ExtractFlatLoopPoints(loop, z);
+            if (pts.Count < 3) return ComputeLoopCenter(loop);
+
+            static bool IsInside(double px, double py, List<XYZ> poly)
+            {
+                bool inside = false;
+                for (int i = 0, j = poly.Count - 1; i < poly.Count; j = i++)
+                {
+                    double xi = poly[i].X, yi = poly[i].Y;
+                    double xj = poly[j].X, yj = poly[j].Y;
+                    bool intersect = ((yi > py) != (yj > py)) &&
+                                     (px < ((xj - xi) * (py - yi) / ((yj - yi) + 1e-12)) + xi);
+                    if (intersect) inside = !inside;
+                }
+                return inside;
+            }
+
+            double twiceArea = 0.0, cx = 0.0, cy = 0.0;
             for (int i = 0; i < pts.Count; i++)
             {
-                XYZ p0 = new XYZ(pts[i].X, pts[i].Y, baseZ);
-                XYZ p1 = new XYZ(pts[(i + 1) % pts.Count].X, pts[(i + 1) % pts.Count].Y, baseZ);
-                if (p0.DistanceTo(p1) > 1e-4)
+                XYZ a = pts[i];
+                XYZ b = pts[(i + 1) % pts.Count];
+                double cross = (a.X * b.Y) - (b.X * a.Y);
+                twiceArea += cross;
+                cx += (a.X + b.X) * cross;
+                cy += (a.Y + b.Y) * cross;
+            }
+
+            if (Math.Abs(twiceArea) > 1e-4)
+            {
+                double centX = cx / (3.0 * twiceArea);
+                double centY = cy / (3.0 * twiceArea);
+                if (IsInside(centX, centY, pts))
                 {
-                    loop.Append(Line.CreateBound(p0, p1));
+                    return new XYZ(centX, centY, z);
                 }
             }
-            if (!loop.IsCounterclockwise(XYZ.BasisZ))
+
+            double minX = pts.Min(p => p.X), maxX = pts.Max(p => p.X);
+            double minY = pts.Min(p => p.Y), maxY = pts.Max(p => p.Y);
+            XYZ best = new XYZ((minX + maxX) * 0.5, (minY + maxY) * 0.5, z);
+            double bestDist = -1.0;
+
+            for (int ix = 1; ix <= 9; ix++)
+            {
+                double x = minX + ((maxX - minX) * ix / 10.0);
+                for (int iy = 1; iy <= 9; iy++)
+                {
+                    double y = minY + ((maxY - minY) * iy / 10.0);
+                    if (!IsInside(x, y, pts)) continue;
+                    XYZ probe = new XYZ(x, y, z);
+                    double minEdgeDist = double.MaxValue;
+                    for (int k = 0; k < pts.Count; k++)
+                    {
+                        double d = DistancePointToSegment2D(probe, pts[k], pts[(k + 1) % pts.Count]);
+                        if (d < minEdgeDist) minEdgeDist = d;
+                    }
+                    if (minEdgeDist > bestDist)
+                    {
+                        bestDist = minEdgeDist;
+                        best = probe;
+                    }
+                }
+            }
+
+            return best;
+        }
+
+        private static CurveLoop BuildLoopFromPoints(List<XYZ> pts, double baseZ)
+        {
+            const double minSegFt = 0.01; // ~3 мм, строго > Revit ShortCurveTolerance
+            List<XYZ> clean = [];
+            foreach (XYZ raw in pts)
+            {
+                XYZ p = new XYZ(raw.X, raw.Y, baseZ);
+                if (clean.Count == 0 || clean[^1].DistanceTo(p) >= minSegFt)
+                {
+                    clean.Add(p);
+                }
+            }
+            while (clean.Count > 2 && clean[^1].DistanceTo(clean[0]) < minSegFt)
+            {
+                clean.RemoveAt(clean.Count - 1);
+            }
+
+            CurveLoop loop = new CurveLoop();
+            if (clean.Count < 3)
+            {
+                return loop;
+            }
+            for (int i = 0; i < clean.Count; i++)
+            {
+                XYZ p0 = clean[i];
+                XYZ p1 = clean[(i + 1) % clean.Count];
+                loop.Append(Line.CreateBound(p0, p1));
+            }
+            if (!loop.IsOpen() && !loop.IsCounterclockwise(XYZ.BasisZ))
             {
                 loop.Flip();
             }
@@ -4512,6 +5206,14 @@ namespace RevitViewPlacer
         {
             try
             {
+                // Синхронно проверяем геометрию контуров ДО вызова Floor.Create,
+                // чтобы не допустить отложенную ошибку Revit «An internal error has occurred» при Commit()!
+                Solid? preCheck = GeometryCreationUtilities.CreateExtrusionGeometry(loops, XYZ.BasisZ, 0.5);
+                if (preCheck == null || preCheck.Volume < 0.001)
+                {
+                    return null;
+                }
+
                 Floor floor = Floor.Create(doc, loops, floorTypeId, levelId);
                 SetZoneMetadata(floor, comment, mark);
 
@@ -4524,7 +5226,24 @@ namespace RevitViewPlacer
             }
             catch
             {
-                // Пропускаем при конфликте геометрии
+                // Если многоконтурная плита с вырезом не прошла проверку, пробуем без внутреннего выреза (или пропускаем)
+                if (loops.Count > 1)
+                {
+                    try
+                    {
+                        CurveLoop outerOnly = CurveLoop.CreateViaCopy(loops[0]);
+                        Solid? preOuter = GeometryCreationUtilities.CreateExtrusionGeometry([outerOnly], XYZ.BasisZ, 0.5);
+                        if (preOuter != null && preOuter.Volume >= 0.001)
+                        {
+                            Floor floor = Floor.Create(doc, [outerOnly], floorTypeId, levelId);
+                            SetZoneMetadata(floor, comment, mark);
+                            Parameter? offsetParam = floor.get_Parameter(BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM);
+                            if (offsetParam is { IsReadOnly: false }) offsetParam.Set(offsetFeet);
+                            return floor;
+                        }
+                    }
+                    catch { }
+                }
                 return null;
             }
         }

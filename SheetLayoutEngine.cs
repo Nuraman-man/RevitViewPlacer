@@ -573,10 +573,11 @@ namespace RevitViewPlacer
             TryDisableViewportTitleLabel(doc, viewport);
             doc.Regenerate();
 
+            (int[] allowedScales, double fillFactor, int minAllowedScale) = GetGostScaleRulesForView(view);
             int chosenScale;
 
-            // Если пользователь явно выбрал масштаб в диалоговом окне (например, М 1:100, М 1:50, М 1:200, М 1:500) —
-            // устанавливаем строго выбранный пользователем масштаб без перезаписи!
+            // Если пользователь явно выбрал масштаб в диалоговом окне (например, М 1:100, М 1:150, М 1:200),
+            // строго сохраняем именно выбранный масштаб и НЕ перебиваем его авто-уменьшением до 1:400!
             if (userForcedScale is > 0)
             {
                 chosenScale = userForcedScale.Value;
@@ -585,8 +586,6 @@ namespace RevitViewPlacer
             }
             else
             {
-                (int[] allowedScales, double fillFactor, int minAllowedScale) = GetGostScaleRulesForView(view);
-
                 // 1. Определяем реальные модельные габариты вида строго по его области подрезки (CropBox)
                 double modelWidthFt = 0.0;
                 double modelHeightFt = 0.0;
@@ -645,23 +644,27 @@ namespace RevitViewPlacer
                     doc.Regenerate();
                 }
 
-                // 3. Контрольная проверка по фактическому контуру после смены масштаба
-                for (int step = 0; step < 4; step++)
+                // 3. Контрольная проверка по фактическому контуру выполняется ТОЛЬКО в режиме «Авто (ГОСТ)»,
+                //    чтобы не сбрасывать масштаб, который пользователь выбрал вручную!
+                int[] autoStepScales = allowedScales
+                    .Concat([150, 250])
+                    .Concat(GostStandardScales)
+                    .Distinct()
+                    .OrderBy(s => s)
+                    .ToArray();
+
+                for (int step = 0; step < 6; step++)
                 {
                     Outline checkOutline = viewport.GetBoxOutline();
                     double wFt = Math.Abs(checkOutline.MaximumPoint.X - checkOutline.MinimumPoint.X);
                     double hFt = Math.Abs(checkOutline.MaximumPoint.Y - checkOutline.MinimumPoint.Y);
 
-                    if (wFt <= targetWidthFt * 1.02 && hFt <= targetHeightFt * 1.02)
+                    if (wFt <= targetWidthFt * 1.05 && hFt <= targetHeightFt * 1.05)
                     {
                         break;
                     }
 
-                    int nextScale = allowedScales.FirstOrDefault(s => s > view.Scale);
-                    if (nextScale <= 0)
-                    {
-                        nextScale = GostStandardScales.FirstOrDefault(s => s > view.Scale);
-                    }
+                    int nextScale = autoStepScales.FirstOrDefault(s => s > view.Scale);
                     if (nextScale <= 0 || !TrySetViewScale(view, nextScale))
                     {
                         break;
@@ -923,25 +926,33 @@ namespace RevitViewPlacer
                 return $"{baseTitle} на отм. {elevStr}{scaleSuffix}";
             }
 
-            // 2. Разрезы
+            // 2. Разрезы (с точными крайними осями, реально показанными на данном разрезе слева направо)
             if (view.ViewType == ViewType.Section)
             {
-                Match mSec = Regex.Match(cleanName, @"(?:Разрез|Сечение|Section)?\s*([0-9А-Яа-яA-Za-z]+(?:\s*[-–—]\s*[0-9А-Яа-яA-Za-z]+)?)", RegexOptions.IgnoreCase);
-                string mark = mSec.Success && !string.IsNullOrWhiteSpace(mSec.Groups[1].Value)
-                    ? Regex.Replace(mSec.Groups[1].Value.Trim(), @"\s*[-–—]\s*", "–")
-                    : cleanName;
-
-                if (mark.Length == 1 && char.IsLetterOrDigit(mark[0]))
+                string mark = ExtractCleanSectionMark(cleanName);
+                if (TryGetViewExtremeAxesLeftToRight(doc, view, out string secLeftAxis, out string secRightAxis))
                 {
-                    mark = $"{mark}–{mark}";
+                    string axesPart = secLeftAxis.Equals(secRightAxis, StringComparison.OrdinalIgnoreCase)
+                        ? $"по оси {secLeftAxis}"
+                        : $"в осях {secLeftAxis}–{secRightAxis}";
+                    return $"Разрез {mark} {axesPart}{scaleSuffix}";
                 }
 
                 return $"Разрез {mark}{scaleSuffix}";
             }
 
-            // 3. Фасады (по ГОСТ 21.501-93 п. 5.3.2 — наименование по крайним координационным осям слева направо)
+            // 3. Фасады (по ГОСТ 21.501-2018 п. 5.3.2 — строго по реальным крайним осям данного вида слева направо)
             if (view.ViewType == ViewType.Elevation)
             {
+                if (TryGetViewExtremeAxesLeftToRight(doc, view, out string elevLeftAxis, out string elevRightAxis))
+                {
+                    if (elevLeftAxis.Equals(elevRightAxis, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return $"Фасад по оси {elevLeftAxis}{scaleSuffix}";
+                    }
+                    return $"Фасад в осях {elevLeftAxis}–{elevRightAxis}{scaleSuffix}";
+                }
+
                 (string numStart, string numEnd, string letStart, string letEnd) = GetExtremeGridLabels(doc);
                 string lower = cleanName.ToLowerInvariant();
 
@@ -1000,6 +1011,190 @@ namespace RevitViewPlacer
             }
 
             return $"{cleanName}{scaleSuffix}";
+        }
+
+        private static string ExtractCleanSectionMark(string cleanName)
+        {
+            // 1. Явная парная марка разреза: «1–1», «2-2», «А–А»
+            Match mPair = Regex.Match(cleanName, @"\b([0-9]+|[А-Яа-яA-Za-z])\s*[-–—]\s*\1\b");
+            if (mPair.Success)
+            {
+                string sym = mPair.Groups[1].Value.ToUpperInvariant();
+                return $"{sym}–{sym}";
+            }
+
+            // 2. Одиночная цифра или буква после слова Разрез / Сечение / Section (например «Разрез 1», «Section 2»)
+            Match mSingle = Regex.Match(cleanName, @"(?:Разрез|Сечение|Section)\s+([0-9]+|[А-Яа-яA-Za-z])\b", RegexOptions.IgnoreCase);
+            if (mSingle.Success)
+            {
+                string sym = mSingle.Groups[1].Value.ToUpperInvariant();
+                return $"{sym}–{sym}";
+            }
+
+            // 3. Продольный / поперечный
+            if (cleanName.Contains("поперечн", StringComparison.OrdinalIgnoreCase))
+            {
+                return "2–2";
+            }
+
+            Match mAnyNum = Regex.Match(cleanName, @"\b(\d+)\b");
+            if (mAnyNum.Success)
+            {
+                string num = mAnyNum.Groups[1].Value;
+                return $"{num}–{num}";
+            }
+
+            return "1–1";
+        }
+
+        /// <summary>
+        /// Определяет реальные крайнюю левую и крайнюю правую координационные оси,
+        /// которые фактически видны/отмечены на данном фасаде или разрезе (строго слева направо вдоль RightDirection).
+        /// </summary>
+        public static bool TryGetViewExtremeAxesLeftToRight(
+            Document doc,
+            View view,
+            out string leftAxis,
+            out string rightAxis)
+        {
+            leftAxis = string.Empty;
+            rightAxis = string.Empty;
+
+            if (view is not ViewSection vs)
+            {
+                return false;
+            }
+
+            try
+            {
+                XYZ rightDir = vs.RightDirection.Normalize();
+                XYZ viewDir = vs.ViewDirection.Normalize();
+                BoundingBoxXYZ? cb = vs.CropBox;
+                XYZ origin = cb?.Transform?.Origin ?? vs.Origin;
+
+                // Проекция габаритов здания вдоль RightDirection вида (для отсечения случайных далёких осей)
+                double bUMin = double.NegativeInfinity;
+                double bUMax = double.PositiveInfinity;
+                BoundingBoxXYZ? buildingBox = ComputeBuildingWorldBoundingBox(doc);
+                if (buildingBox != null)
+                {
+                    XYZ[] corners =
+                    [
+                        new XYZ(buildingBox.Min.X, buildingBox.Min.Y, 0),
+                        new XYZ(buildingBox.Max.X, buildingBox.Min.Y, 0),
+                        new XYZ(buildingBox.Max.X, buildingBox.Max.Y, 0),
+                        new XYZ(buildingBox.Min.X, buildingBox.Max.Y, 0)
+                    ];
+                    bUMin = double.MaxValue;
+                    bUMax = double.MinValue;
+                    foreach (XYZ c in corners)
+                    {
+                        double u = (c - origin).DotProduct(rightDir);
+                        if (u < bUMin) bUMin = u;
+                        if (u > bUMax) bUMax = u;
+                    }
+                }
+                else if (vs.CropBoxActive && cb != null)
+                {
+                    bUMin = cb.Min.X;
+                    bUMax = cb.Max.X;
+                }
+
+                // 1. Приоритет: реальные видимые на данном виде оси Grid (с учётом скрытых на виде и повёрнутых зданий!)
+                List<(double U, string Name)> found = CollectTransverseGridsForView(
+                    new FilteredElementCollector(doc, vs.Id).OfClass(typeof(Grid)).Cast<Grid>(),
+                    origin, rightDir, viewDir, bUMin, bUMax);
+
+                // 2. Резерв: если системные Grid на виде скрыты и оси нарисованы через GostGridManager — берём тот же список
+                if (found.Count < 2)
+                {
+                    double uMinForHelper = double.IsFinite(bUMin) ? bUMin : (cb?.Min.X ?? -100.0);
+                    double uMaxForHelper = double.IsFinite(bUMax) ? bUMax : (cb?.Max.X ?? 100.0);
+                    List<GostGridItem> used = GostGridManager.GetUsedGridsForSectionOrElevation(
+                        doc, vs, origin, rightDir, uMinForHelper, uMaxForHelper, Math.Max(1, vs.Scale) * MmToFeet);
+
+                    if (used.Count >= 1)
+                    {
+                        found = used
+                            .Where(it => !string.IsNullOrWhiteSpace(it.Name))
+                            .Select(it => (it.U, it.Name.Trim()))
+                            .OrderBy(it => it.U)
+                            .ToList();
+                    }
+                }
+
+                // 3. Последний резерв: все проектные оси, перпендикулярные плоскости данного вида
+                if (found.Count < 2)
+                {
+                    List<(double U, string Name)> allProj = CollectTransverseGridsForView(
+                        new FilteredElementCollector(doc).OfClass(typeof(Grid)).Cast<Grid>(),
+                        origin, rightDir, viewDir, bUMin, bUMax);
+                    if (allProj.Count > found.Count)
+                    {
+                        found = allProj;
+                    }
+                }
+
+                if (found.Count == 0)
+                {
+                    return false;
+                }
+
+                found = found.OrderBy(x => x.U).ToList();
+                leftAxis = found[0].Name;
+                rightAxis = found[^1].Name;
+                return !string.IsNullOrWhiteSpace(leftAxis) && !string.IsNullOrWhiteSpace(rightAxis);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static List<(double U, string Name)> CollectTransverseGridsForView(
+            IEnumerable<Grid> grids,
+            XYZ origin,
+            XYZ rightDir,
+            XYZ viewDir,
+            double bUMin,
+            double bUMax)
+        {
+            List<(double U, string Name)> inBuilding = [];
+            List<(double U, string Name)> allTransverse = [];
+            double marginFt = 3000.0 * MmToFeet;
+
+            foreach (Grid g in grids)
+            {
+                if (g.ViewSpecific || g.Curve is not Line gLine) continue;
+                string gName = (g.Name ?? string.Empty).Trim();
+                if (string.IsNullOrEmpty(gName) || GostGridManager.IsExtraUnusedGridName(gName)) continue;
+
+                XYZ p1 = gLine.GetEndPoint(0);
+                XYZ p2 = gLine.GetEndPoint(1);
+                XYZ vLine = p2 - p1;
+                XYZ vFlat = new XYZ(vLine.X, vLine.Y, 0.0);
+                if (vFlat.GetLength() < 1e-4) continue;
+
+                // Ось должна пересекать плоскость вида (быть поперечной к фасаду/разрезу, а не параллельной ему!)
+                XYZ dirFlat = vFlat.Normalize();
+                if (Math.Abs(dirFlat.DotProduct(viewDir)) < 0.35) continue;
+
+                double denom = vLine.DotProduct(viewDir);
+                if (Math.Abs(denom) < 1e-5) continue;
+
+                double tParam = (origin - p1).DotProduct(viewDir) / denom;
+                XYZ pInt = p1 + (tParam * vLine);
+                double u = (pInt - origin).DotProduct(rightDir);
+
+                allTransverse.Add((u, gName));
+                if (!double.IsFinite(bUMin) || (u >= bUMin - marginFt && u <= bUMax + marginFt))
+                {
+                    inBuilding.Add((u, gName));
+                }
+            }
+
+            List<(double U, string Name)> chosen = inBuilding.Count >= 2 ? inBuilding : allTransverse;
+            return chosen.OrderBy(x => x.U).ToList();
         }
 
         public static (string NumStart, string NumEnd, string LetStart, string LetEnd) GetExtremeGridLabels(Document doc)

@@ -69,7 +69,25 @@ namespace RevitViewPlacer
                     assemblyName: assemblyPath,
                     className: typeof(ApplyGostViewStyleCommand).FullName!)
                 {
-                    ToolTip = "Оформляет активный вид по ГОСТ 21.501-93: расставляет высотные отметки и линию земли внутри вида, убирает мусор и настраивает подрезку."
+                    ToolTip = "Оформляет активный вид по ГОСТ 21.501: для разрезов открывает мастер настроек ГОСТ 21.501, для фасадов и планов расставляет отметки, оси и линию земли."
+                };
+
+                PushButtonData formatSectionsBtnData = new PushButtonData(
+                    name: "FormatSectionsGostButton",
+                    text: "Разрезы\nГОСТ 21.501",
+                    assemblyName: assemblyPath,
+                    className: typeof(FormatSectionsCommand).FullName!)
+                {
+                    ToolTip = "Пакетное оформление разрезов по ГОСТ 21.501: шаблон вида, штриховки материалов, разведение близких уровней, оси, вертикальные/горизонтальные размеры, RoomTag, составы конструкций и привязка к планам."
+                };
+
+                PushButtonData facadesBtnData = new PushButtonData(
+                    name: "FacadesGostButton",
+                    text: "Фасады\nГОСТ 21.501",
+                    assemblyName: assemblyPath,
+                    className: typeof(FacadesCommand).FullName!)
+                {
+                    ToolTip = "Одним нажатием создаёт и оформляет 4 фасада по ГОСТ 21.501: реальные имена по осям, графика Цветной (RAL)/Чертёж, оси, ступенчатые отметки, марки и размеры проёмов (ОК-1/Д-2), выноски материалов, ведомость отделки и листы А3 (АР-09…АР-12)."
                 };
 
                 PushButtonData generateFromDwgBtnData = new PushButtonData(
@@ -90,6 +108,33 @@ namespace RevitViewPlacer
                     ToolTip = "Автоматическая расстановка мебели и оборудования по помещениям (хостел, ресторан, офис, санузлы) из ваших папок с семействами .rfa."
                 };
 
+                PushButtonData columnBeamsBtnData = new PushButtonData(
+                    name: "ColumnBeamsButton",
+                    text: "Ригели\nпо колоннам",
+                    assemblyName: assemblyPath,
+                    className: typeof(ColumnBeamsCommand).FullName!)
+                {
+                    ToolTip = "Находит колонны в модели, подбирает ортогональные пролёты и автоматически создаёт между ними ригели выбранного типа с соединением геометрии (единая отмена Ctrl+Z)."
+                };
+
+                PushButtonData columnFoundationsBtnData = new PushButtonData(
+                    name: "ColumnFoundationsButton",
+                    text: "Фундаменты\nпо колоннам",
+                    assemblyName: assemblyPath,
+                    className: typeof(ColumnFoundationsCommand).FullName!)
+                {
+                    ToolTip = "Автоматически строит столбчатые (ФМ-1, ФМ-2...), ленточные или плитные фундаменты под несущими колоннами с бетонной подготовкой, удлинением колонн и соединением геометрии."
+                };
+
+                PushButtonData gostAnnotBtnData = new PushButtonData(
+                    name: "GostAnnotationsButton",
+                    text: "Стандарты ГОСТ\n(Аннотации)",
+                    assemblyName: assemblyPath,
+                    className: typeof(ReplaceAmericanAnnotationsCommand).FullName!)
+                {
+                    ToolTip = "Загружает встроенную библиотеку российских аннотаций (184 .rfa) и заменяет американские обозначения уровней, осей, разрезов, отметок, марок и размеров на стандарты ГОСТ."
+                };
+
                 PushButtonData pythonRunnerBtnData = new PushButtonData(
                     name: "PythonScriptRunnerButton",
                     text: "Python Скрипт\n(pyRevit / API)",
@@ -105,7 +150,12 @@ namespace RevitViewPlacer
                 panel.AddItem(roomTagBtnData);
                 panel.AddItem(renumberRoomsBtnData);
                 panel.AddItem(applyGostViewStyleBtnData);
+                panel.AddItem(formatSectionsBtnData);
+                panel.AddItem(facadesBtnData);
+                panel.AddItem(gostAnnotBtnData);
                 panel.AddItem(autoFurnishBtnData);
+                panel.AddItem(columnBeamsBtnData);
+                panel.AddItem(columnFoundationsBtnData);
                 panel.AddItem(pythonRunnerBtnData);
                 return Result.Succeeded;
             }
