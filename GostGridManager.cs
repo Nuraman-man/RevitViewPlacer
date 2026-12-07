@@ -892,6 +892,43 @@ namespace RevitViewPlacer
             HashSet<ElementId> activeGridIds,
             Action<XYZ> expandCrop)
         {
+            // Микро-выравнивание почти концентрических дуговых осей (<= 30 мм дрейф центра, например 2–3 мм),
+            // из-за которого Revit отказывается строить единую радиальную размерную цепочку [А, Б, В]
+            if (ps.Arcs.Count >= 2)
+            {
+                XYZ refC = ps.Arcs[0].Arc.Center;
+                double microTolFt = 30.0 * MmToFeet;
+                bool movedAny = false;
+                for (int i = 1; i < ps.Arcs.Count; i++)
+                {
+                    Grid ag = ps.Arcs[i].Grid;
+                    if (ag.Pinned || ag.Curve is not Arc curArc) continue;
+                    XYZ delta2d = new XYZ(refC.X - curArc.Center.X, refC.Y - curArc.Center.Y, 0.0);
+                    double errFt = delta2d.GetLength();
+                    if (errFt > (0.02 * MmToFeet) && errFt <= microTolFt)
+                    {
+                        try
+                        {
+                            ElementTransformUtils.MoveElement(doc, ag.Id, delta2d);
+                            movedAny = true;
+                        }
+                        catch { }
+                    }
+                }
+                if (movedAny)
+                {
+                    try { doc.Regenerate(); } catch { }
+                    for (int i = 0; i < ps.Arcs.Count; i++)
+                    {
+                        if (ps.Arcs[i].Grid.Curve is Arc updArc)
+                        {
+                            ps.Arcs[i] = new PolarArcItem { Grid = ps.Arcs[i].Grid, Arc = updArc, Radius = updArc.Radius };
+                        }
+                    }
+                    ps.Center = new XYZ(ps.Arcs[0].Arc.Center.X, ps.Arcs[0].Arc.Center.Y, 0.0);
+                }
+            }
+
             XYZ c = ps.Center;
             double z = planView.GenLevel?.Elevation ?? 0.0;
             XYZ cPlan = new XYZ(c.X, c.Y, z);
@@ -950,19 +987,22 @@ namespace RevitViewPlacer
                 expandCrop(cPlan + (ray.OutwardDir * rRayStart));
             }
 
+            // Если на верхнем этаже часть лучей была скрыта пользователем, для ориентации дуг и их размеров берём полный веер ps.Rays
+            List<PolarRayItem> sectorRays = activeRays.Count >= 2 ? activeRays : ps.Rays;
+
             // Определяем, с какой стороны веера (у первого или последнего луча) больше свободного пространства
             // (на S-образных зданиях с двумя центрами автоматически выводит кружки дуг и радиальные размеры наружу!)
-            bool bubbleAtFirst = ChooseOpenArcSideIsFirst(ps, allPolarSystems, activeRays, rInner, rOuter, floorPts);
+            bool bubbleAtFirst = ChooseOpenArcSideIsFirst(ps, allPolarSystems, sectorRays, rInner, rOuter, floorPts);
 
             // Угловые отступы для 2 рядов радиальных размеров и кружков дуг (строго по радиусу от центра!)
             double rMidForAng = Math.Max(3.0, (rInner + rOuter) * 0.5);
-            double radialStepAng = Math.Min(0.18, (10.0 * scaleFt) / rMidForAng);
-            double radialTotalAng = Math.Min(0.32, (19.0 * scaleFt) / rMidForAng);
+            double radialStepAng = Math.Min(0.20, (11.0 * scaleFt) / rMidForAng);
+            double radialTotalAng = Math.Min(0.35, (21.0 * scaleFt) / rMidForAng);
 
             // 4. Настраиваем дуговые (кольцевые) оси: аккуратные вылеты за крайние лучи, кружок на открытой стороне
             if (activeArcs.Count > 0)
             {
-                ConfigureArcGridsInPlan(planView, cPlan, activeArcs, activeRays, bubbleAtFirst, radialTotalAng, scaleFt, expandCrop);
+                ConfigureArcGridsInPlan(planView, cPlan, activeArcs, sectorRays, bubbleAtFirst, radialTotalAng, scaleFt, expandCrop);
             }
 
             // 5. Нативные угловые размеры ГОСТ между соседними лучами + общий угол (ГОСТ Р 21.101-2020 Рис. 6–8)
@@ -975,7 +1015,7 @@ namespace RevitViewPlacer
             if (activeArcs.Count >= 2 && gostLinDimType != null)
             {
                 DrawPolarRadialArcDimensions(
-                    doc, planView, cPlan, activeArcs, activeRays,
+                    doc, planView, cPlan, activeArcs, sectorRays,
                     bubbleAtFirst, radialStepAng, radialTotalAng,
                     scaleFt, gostLinDimType, expandCrop);
             }
@@ -1159,6 +1199,28 @@ namespace RevitViewPlacer
                             try { g.ShowBubbleInView(bubbleEnd, planView); } catch { }
                             try { g.HideBubbleInView(tailEnd, planView); } catch { }
 
+                            // Авто-отвод кружка дуговой оси наружу, если радиальный шаг с предыдущей дугой < 9.5 мм на листе (например Б-В = 1850 мм в М 1:500)
+                            int idxArc = activeArcs.IndexOf(item);
+                            if (idxArc > 0 && (r - activeArcs[idxArc - 1].Radius) < (9.5 * scaleFt))
+                            {
+                                try
+                                {
+                                    double bAng = bubbleAtFirst ? aStart : aEnd;
+                                    XYZ radOut = new XYZ(Math.Cos(bAng), Math.Sin(bAng), 0.0);
+                                    double tangSign = (bubbleAtFirst == ccw) ? -1.0 : 1.0;
+                                    XYZ tangOut = new XYZ(-Math.Sin(bAng) * tangSign, Math.Cos(bAng) * tangSign, 0.0);
+                                    Leader? ldr = g.GetLeader(bubbleEnd, planView) ?? g.AddLeader(bubbleEnd, planView);
+                                    if (ldr != null)
+                                    {
+                                        XYZ anc = ldr.Anchor;
+                                        ldr.Elbow = anc + (radOut * (3.5 * scaleFt)) + (tangOut * (2.0 * scaleFt));
+                                        ldr.End = anc + (radOut * (6.5 * scaleFt)) + (tangOut * (4.0 * scaleFt));
+                                        g.SetLeader(bubbleEnd, planView, ldr);
+                                    }
+                                }
+                                catch { }
+                            }
+
                             expandCrop(pStart);
                             expandCrop(pEnd);
                             expandCrop(pMid);
@@ -1316,32 +1378,71 @@ namespace RevitViewPlacer
             XYZ dirStep = new XYZ(Math.Cos(stepAng), Math.Sin(stepAng), 0.0);
             XYZ dirTotal = new XYZ(Math.Cos(totalAng), Math.Sin(totalAng), 0.0);
 
-            double rStart = Math.Max(0.5, activeArcs.First().Radius - (2.0 * scaleFt));
-            double rEnd = activeArcs.Last().Radius + (2.0 * scaleFt);
+            XYZ exactCenter = new XYZ(activeArcs[0].Arc.Center.X, activeArcs[0].Arc.Center.Y, centerPlan.Z);
+            double rStart = Math.Max(0.5, activeArcs.First().Radius - (2.5 * scaleFt));
+            double rEnd = activeArcs.Last().Radius + (4.0 * scaleFt);
 
             try
             {
-                Line dimLine = Line.CreateBound(centerPlan + (dirStep * rStart), centerPlan + (dirStep * rEnd));
+                Line dimLine = Line.CreateBound(exactCenter + (dirStep * rStart), exactCenter + (dirStep * rEnd));
                 ReferenceArray refs = new ReferenceArray();
                 foreach (PolarArcItem a in activeArcs)
                 {
                     refs.Append(new Reference(a.Grid));
                 }
-                doc.Create.NewDimension(planView, dimLine, refs, linDimType);
-                expandCrop(centerPlan + (dirStep * rEnd));
-
-                // Второй ряд — общий радиальный габарит между внутренней и внешней кольцевой осью (строго по радиусу!)
-                if (activeArcs.Count > 2)
+                Dimension? stepDim = doc.Create.NewDimension(planView, dimLine, refs, linDimType);
+                if (stepDim != null && stepDim.Segments.Size >= 2)
                 {
-                    Line totalLine = Line.CreateBound(centerPlan + (dirTotal * rStart), centerPlan + (dirTotal * rEnd));
+                    // Если узкий радиальный шаг (< 6 мм на листе, например 1850 мм в М 1:500) налезает на соседний текст — выносим текст наружу
+                    foreach (DimensionSegment seg in stepDim.Segments)
+                    {
+                        if ((seg.Value ?? 0.0) < (6.0 * scaleFt))
+                        {
+                            try { seg.TextPosition = seg.Origin + (dirStep * (5.5 * scaleFt)); } catch { }
+                        }
+                    }
+                }
+                expandCrop(exactCenter + (dirStep * rEnd));
+            }
+            catch
+            {
+                // Запасной попарный вариант, если центры дуг разнесены > 30 мм
+                for (int i = 0; i < activeArcs.Count - 1; i++)
+                {
+                    try
+                    {
+                        XYZ c1 = new XYZ(activeArcs[i].Arc.Center.X, activeArcs[i].Arc.Center.Y, centerPlan.Z);
+                        XYZ c2 = new XYZ(activeArcs[i + 1].Arc.Center.X, activeArcs[i + 1].Arc.Center.Y, centerPlan.Z);
+                        XYZ pairDir = c1.DistanceTo(c2) > 1e-4 ? (c2 - c1).Normalize() : dirStep;
+                        if (pairDir.DotProduct(dirStep) < 0) pairDir = -pairDir;
+                        Line pairLine = Line.CreateBound(c1 + (pairDir * rStart), c1 + (pairDir * rEnd));
+                        ReferenceArray pRefs = new ReferenceArray();
+                        pRefs.Append(new Reference(activeArcs[i].Grid));
+                        pRefs.Append(new Reference(activeArcs[i + 1].Grid));
+                        doc.Create.NewDimension(planView, pairLine, pRefs, linDimType);
+                    }
+                    catch { }
+                }
+            }
+
+            // Второй ряд — общий радиальный габарит между внутренней и внешней кольцевой осью (строго по радиусу!)
+            if (activeArcs.Count > 2)
+            {
+                try
+                {
+                    XYZ cFirst = new XYZ(activeArcs.First().Arc.Center.X, activeArcs.First().Arc.Center.Y, centerPlan.Z);
+                    XYZ cLast = new XYZ(activeArcs.Last().Arc.Center.X, activeArcs.Last().Arc.Center.Y, centerPlan.Z);
+                    XYZ totDir = cFirst.DistanceTo(cLast) > 1e-4 ? (cLast - cFirst).Normalize() : dirTotal;
+                    if (totDir.DotProduct(dirTotal) < 0) totDir = -totDir;
+                    Line totalLine = Line.CreateBound(cFirst + (totDir * rStart), cFirst + (totDir * rEnd));
                     ReferenceArray totRefs = new ReferenceArray();
                     totRefs.Append(new Reference(activeArcs.First().Grid));
                     totRefs.Append(new Reference(activeArcs.Last().Grid));
                     doc.Create.NewDimension(planView, totalLine, totRefs, linDimType);
-                    expandCrop(centerPlan + (dirTotal * rEnd));
+                    expandCrop(cFirst + (totDir * rEnd));
                 }
+                catch { }
             }
-            catch { }
         }
 
         #endregion

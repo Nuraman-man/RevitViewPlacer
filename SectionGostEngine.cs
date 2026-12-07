@@ -696,6 +696,10 @@ namespace RevitViewPlacer
                 // Сбрасываем любые прошлые поэлементные переопределения, чтобы работали чистые заливки шаблона/вида
                 ResetPreviousSectionElementOverrides(doc, sec);
 
+                // Пол 1-го этажа (отм. ±0.000) красим в разрезе в сплошной ЧЁРНЫЙ цвет вместе с колоннами и ригелями,
+                // тогда как перекрытия верхних этажей и кровля остаются серыми (RGB 155,155,155)
+                ApplyBlackFirstFloorSlabOverrides(doc, sec, groundZ);
+
                 // Рисуем нормативную линию земли со штриховкой 45° по ГОСТ 21.501
                 wideStyle = ViewGostStyler.GetOrCreateGostLineStyle(doc, ViewGostStyler.GostGroundSubcategoryName, 0, 0, 0, 4);
                 thinStyle = ViewGostStyler.GetOrCreateGostLineStyle(doc, ViewGostStyler.GostLineSubcategoryName, 0, 0, 0, 1);
@@ -1149,6 +1153,104 @@ namespace RevitViewPlacer
                 }
                 catch { }
             }
+        }
+
+        /// <summary>
+        /// Переопределяет графику плиты пола 1-го этажа в разрезе в сплошной ЧЁРНЫЙ цвет (RGB 0,0,0)
+        /// наравне с колоннами и ригелями, оставляя все вышележащие перекрытия (2-й этаж и выше) серыми.
+        /// </summary>
+        internal static void ApplyBlackFirstFloorSlabOverrides(Document doc, View sec, double? knownGroundZ = null)
+        {
+            try
+            {
+                FillPatternElement? patSolid = new FilteredElementCollector(doc)
+                    .OfClass(typeof(FillPatternElement))
+                    .Cast<FillPatternElement>()
+                    .FirstOrDefault(fp =>
+                    {
+                        try { return fp.GetFillPattern().IsSolidFill; }
+                        catch { return false; }
+                    });
+
+                if (patSolid == null) return;
+
+                double refFirstFloorZ;
+                Level? firstLevel = new FilteredElementCollector(doc)
+                    .OfClass(typeof(Level))
+                    .Cast<Level>()
+                    .Where(l =>
+                    {
+                        string n = l.Name ?? string.Empty;
+                        return !n.StartsWith("ГП", StringComparison.OrdinalIgnoreCase) &&
+                               !n.Contains("Генплан", StringComparison.OrdinalIgnoreCase) &&
+                               !n.Contains("Site", StringComparison.OrdinalIgnoreCase) &&
+                               !n.Contains("Топо", StringComparison.OrdinalIgnoreCase);
+                    })
+                    .OrderBy(l => Math.Abs(l.Elevation))
+                    .ThenBy(l => l.Elevation)
+                    .FirstOrDefault();
+
+                if (knownGroundZ.HasValue)
+                {
+                    refFirstFloorZ = knownGroundZ.Value;
+                }
+                else if (firstLevel != null)
+                {
+                    refFirstFloorZ = firstLevel.Elevation;
+                }
+                else
+                {
+                    refFirstFloorZ = 0.0;
+                }
+
+                Color pureBlack = new Color(0, 0, 0);
+                OverrideGraphicSettings blackFloor1Ogs = new OverrideGraphicSettings();
+                blackFloor1Ogs.SetCutLineWeight(4);
+                blackFloor1Ogs.SetCutLineColor(pureBlack);
+                blackFloor1Ogs.SetProjectionLineWeight(1);
+                blackFloor1Ogs.SetProjectionLineColor(pureBlack);
+                blackFloor1Ogs.SetCutForegroundPatternId(patSolid.Id);
+                blackFloor1Ogs.SetCutForegroundPatternColor(pureBlack);
+                blackFloor1Ogs.SetCutForegroundPatternVisible(true);
+                blackFloor1Ogs.SetCutBackgroundPatternId(patSolid.Id);
+                blackFloor1Ogs.SetCutBackgroundPatternColor(pureBlack);
+                blackFloor1Ogs.SetCutBackgroundPatternVisible(true);
+                blackFloor1Ogs.SetSurfaceTransparency(0);
+
+                double zTol = MmToFeet(800.0);
+
+                foreach (Element f in new FilteredElementCollector(doc, sec.Id)
+                    .OfCategory(BuiltInCategory.OST_Floors)
+                    .WhereElementIsNotElementType())
+                {
+                    if (SheetLayoutEngine.IsSitePlanElement(doc, f)) continue;
+
+                    bool isFirstFloor = false;
+                    if (firstLevel != null && f.LevelId == firstLevel.Id)
+                    {
+                        double hOff = f.get_Parameter(BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM)?.AsDouble() ?? 0.0;
+                        if (Math.Abs((firstLevel.Elevation + hOff) - refFirstFloorZ) <= zTol)
+                        {
+                            isFirstFloor = true;
+                        }
+                    }
+
+                    if (!isFirstFloor)
+                    {
+                        BoundingBoxXYZ? bb = f.get_BoundingBox(null);
+                        if (bb != null && Math.Abs(bb.Max.Z - refFirstFloorZ) <= zTol)
+                        {
+                            isFirstFloor = true;
+                        }
+                    }
+
+                    if (isFirstFloor)
+                    {
+                        try { sec.SetElementOverrides(f.Id, blackFloor1Ogs); } catch { }
+                    }
+                }
+            }
+            catch { }
         }
 
         private static void ResetPreviousSectionElementOverrides(Document doc, ViewSection sec)

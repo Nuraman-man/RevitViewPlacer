@@ -440,6 +440,9 @@ namespace RevitViewPlacer
                     catch { }
                 }
 
+                // Пол 1-го этажа красим в сплошной чёрный вместе с колоннами и ригелями
+                SectionGostEngine.ApplyBlackFirstFloorSlabOverrides(doc, sectionView);
+
                 // Стены, фундамент, лестницы — жирный контур сечения без сплошной чёрной заливки
                 OverrideGraphicSettings contourOgs = new OverrideGraphicSettings();
                 contourOgs.SetCutLineWeight(4);
