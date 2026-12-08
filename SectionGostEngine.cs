@@ -1852,20 +1852,18 @@ namespace RevitViewPlacer
                 }
             }
 
-            // Все уникальные верхние строго горизонтальные грани перекрытий и кровель (перила на многоэтажках не берём!)
+            // Все уникальные верхние строго горизонтальные грани перекрытий, кровель и верха парапетов/стен
+            // (OST_StairsRailing НЕ используем: ссылки на внутренний TopRail ломаются на Regenerate с FaultyAtomsCheck и откатывают транзакцию!)
             double mergeTol = isTallBuilding ? MmToFeet(250.0) : MmToFeet(45.0);
             CollectUniqueTopFaceReferencesInSection(doc, sec, BuiltInCategory.OST_Floors, refPoints, mergeTolFt: mergeTol);
             CollectUniqueTopFaceReferencesInSection(doc, sec, BuiltInCategory.OST_Roofs, refPoints, mergeTolFt: mergeTol);
-            if (!isTallBuilding)
-            {
-                CollectUniqueTopFaceReferencesInSection(doc, sec, BuiltInCategory.OST_StairsRailing, refPoints, minZFilter: groundZ + MmToFeet(2400.0), mergeTolFt: mergeTol);
-            }
 
-            if (refPoints.Count < 2)
+            (Reference? wallTopRef, XYZ? wallTopPt) = FindHorizontalFaceReferenceInSection(
+                doc, sec, BuiltInCategory.OST_Walls, findTopFace: true);
+            if (wallTopRef != null && wallTopPt != null)
             {
-                (Reference? wallTopRef, XYZ? wallTopPt) = FindHorizontalFaceReferenceInSection(
-                    doc, sec, BuiltInCategory.OST_Walls, findTopFace: true);
-                if (wallTopRef != null && wallTopPt != null)
+                double maxExistingZ = refPoints.Count > 0 ? refPoints.Max(p => p.Z) : double.MinValue;
+                if (refPoints.Count < 2 || wallTopPt.Z > maxExistingZ + mergeTol)
                 {
                     refPoints.Add((wallTopPt.Z, wallTopRef));
                 }
@@ -3925,7 +3923,7 @@ namespace RevitViewPlacer
                     GeometryElement? geom = el.get_Geometry(opt);
                     if (geom == null) continue;
 
-                    ScanGeometryForHorizontalFace(geom, Transform.Identity, findTopFace, ref bestZ, ref bestRef, ref bestPt);
+                    ScanGeometryForHorizontalFace(geom, Transform.Identity, findTopFace, el.Id, ref bestZ, ref bestRef, ref bestPt);
                 }
                 catch { }
             }
@@ -3963,7 +3961,7 @@ namespace RevitViewPlacer
                     double bestZ = double.MinValue;
                     Reference? bestRef = null;
                     XYZ? bestPt = null;
-                    ScanGeometryForHorizontalFace(geom, Transform.Identity, findTopFace: true, ref bestZ, ref bestRef, ref bestPt);
+                    ScanGeometryForHorizontalFace(geom, Transform.Identity, findTopFace: true, el.Id, ref bestZ, ref bestRef, ref bestPt);
 
                     if (bestRef != null && bestPt != null)
                     {
@@ -3982,6 +3980,7 @@ namespace RevitViewPlacer
             GeometryElement geom,
             Transform transform,
             bool findTopFace,
+            ElementId expectedElementId,
             ref double bestZ,
             ref Reference? bestRef,
             ref XYZ? bestPt)
@@ -3994,6 +3993,9 @@ namespace RevitViewPlacer
                     {
                         if (face is not PlanarFace pf) continue;
                         if (pf.Reference == null || pf.Area < 0.25) continue;
+                        // Отсекаем ссылки на внутренние/вложенные подэлементы (<Unknown Category>, например TopRail),
+                        // которые становятся невалидными при регенерации и вызывают FaultyAtomsCheck!
+                        if (pf.Reference.ElementId != expectedElementId) continue;
 
                         XYZ normal = transform.OfVector(pf.FaceNormal).Normalize();
                         // СТРОГО горизонтальная грань (> 0.9995, допуск < 1.8°), чтобы исключить наклонные пандусы/кровли,
@@ -4020,7 +4022,7 @@ namespace RevitViewPlacer
                     GeometryElement? instGeom = gi.GetInstanceGeometry();
                     if (instGeom != null)
                     {
-                        ScanGeometryForHorizontalFace(instGeom, Transform.Identity, findTopFace, ref bestZ, ref bestRef, ref bestPt);
+                        ScanGeometryForHorizontalFace(instGeom, Transform.Identity, findTopFace, expectedElementId, ref bestZ, ref bestRef, ref bestPt);
                     }
                 }
             }

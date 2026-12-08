@@ -158,9 +158,11 @@ namespace RevitViewPlacer
                 int renumberedRoomsCount = 0;
                 List<string> scaleReportLines = [];
 
+                List<string> txArErrors = [];
+                TransactionStatus txArCommitStatus = TransactionStatus.Uninitialized;
                 using (Transaction txAr = new Transaction(doc, "Создание и оформление комплекта листов по ГОСТ РК и СН РК"))
                 {
-                    SheetLayoutEngine.ConfigureSilentTransaction(txAr);
+                    SheetLayoutEngine.ConfigureSilentTransaction(txAr, rollbackOnUnresolvableError: false, capturedErrors: txArErrors);
                     txAr.Start();
 
                     titleBlockSymbol = FindOrLoadCustomTitleBlockSymbol(doc) ?? titleBlockSymbol;
@@ -864,7 +866,18 @@ namespace RevitViewPlacer
                         try { doc.Delete(emptyTmpSheets); } catch { }
                     }
 
-                    txAr.Commit();
+                    txArCommitStatus = txAr.Commit();
+                }
+
+                if (txArCommitStatus != TransactionStatus.Committed)
+                {
+                    string errDetails = txArErrors.Count > 0
+                        ? "\n\nПричины Revit:\n• " + string.Join("\n• ", txArErrors.Distinct().Take(8))
+                        : string.Empty;
+                    TaskDialog.Show(
+                        "Ошибка создания листов",
+                        $"Revit отменил транзакцию создания листов (статус: {txArCommitStatus}).{errDetails}");
+                    return Result.Failed;
                 }
 
                 string scaleSummaryBlock = scaleReportLines.Count > 0
