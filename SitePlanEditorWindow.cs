@@ -22,6 +22,24 @@ namespace RevitViewPlacer
 {
     public sealed record Point2D(double X, double Y);
 
+    public sealed class FunctionalZonePlacement
+    {
+        public string Key { get; set; } = string.Empty;
+        public double X0 { get; set; }
+        public double Y0 { get; set; }
+        public double W { get; set; }
+        public double H { get; set; }
+
+        public FunctionalZonePlacement Clone() => new()
+        {
+            Key = Key,
+            X0 = X0,
+            Y0 = Y0,
+            W = W,
+            H = H
+        };
+    }
+
     public sealed class SiteZonePolygon
     {
         public string Name { get; set; } = "Зона";
@@ -63,12 +81,14 @@ namespace RevitViewPlacer
         public bool IncludePerimeterTrees { get; init; } = true;
         public int TreeDensityLevel { get; init; } = 1;
         public List<SiteTreeItem> Trees { get; init; } = [];
+        public Dictionary<string, FunctionalZonePlacement> FunctionalZones { get; init; } = new(StringComparer.OrdinalIgnoreCase);
 
         public static EditorHistoryState CreateSnapshot(
             List<Point2D> boundary,
             List<SiteZonePolygon> asphalt,
             List<SiteZonePolygon> paving,
             List<SiteTreeItem> trees,
+            Dictionary<string, FunctionalZonePlacement>? functionalZones = null,
             int treeDensity = 1,
             bool incTerrace = true,
             bool incPlaza = true,
@@ -81,12 +101,22 @@ namespace RevitViewPlacer
             bool incFence = true,
             bool incTrees = true)
         {
+            Dictionary<string, FunctionalZonePlacement> clonedFunc = new(StringComparer.OrdinalIgnoreCase);
+            if (functionalZones != null)
+            {
+                foreach (var kv in functionalZones)
+                {
+                    clonedFunc[kv.Key] = kv.Value.Clone();
+                }
+            }
+
             return new EditorHistoryState
             {
                 BoundaryPoints = boundary.Select(p => new Point2D(p.X, p.Y)).ToList(),
                 AsphaltZones = asphalt.Select(CloneZone).ToList(),
                 PavingZones = paving.Select(CloneZone).ToList(),
                 Trees = trees.Select(t => t.Clone()).ToList(),
+                FunctionalZones = clonedFunc,
                 TreeDensityLevel = treeDensity,
                 IncludeTerrace = incTerrace,
                 IncludeFountainPlaza = incPlaza,
@@ -144,6 +174,9 @@ namespace RevitViewPlacer
         public int TreeDensityLevel { get; set; } = 1;
         public List<SiteTreeItem> Trees { get; set; } = [];
 
+        // Пользовательские координаты функциональных зон (в метрах относительно центра здания)
+        public Dictionary<string, FunctionalZonePlacement> FunctionalZones { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
         // Цвета слоев
         public RevitColor BuildingColor { get; set; } = new RevitColor(255, 255, 255);
         public RevitColor AsphaltColor { get; set; } = new RevitColor(60, 64, 70);
@@ -200,6 +233,10 @@ namespace RevitViewPlacer
         private List<SiteTreeItem> _trees = [];
         private int _draggingTreeIndex = -1;
         private bool _isErasingTreesDrag = false;
+        private Dictionary<string, FunctionalZonePlacement> _functionalZones = new(StringComparer.OrdinalIgnoreCase);
+        private string? _draggingFunctionalZoneKey;
+        private Point2D _draggingFunctionalZoneOffset = new(0.0, 0.0);
+        private string? _hoveredFunctionalZoneKey;
 
         // Стек истории изменений для Ctrl+Z и Ctrl+Y
         private readonly Stack<EditorHistoryState> _undoStack = new();
@@ -1024,8 +1061,122 @@ namespace RevitViewPlacer
                 ]
             });
 
-            // 5. Красивая автоматическая расстановка деревьев и кустарников в зелёных зонах
+            // 5. Функциональные зоны генплана (хоздвор и парковка персонала — слева у служебного входа, детская площадка — рядом со сквером)
+            InitDefaultFunctionalZones();
+
+            // 6. Красивая автоматическая расстановка деревьев и кустарников в зелёных зонах
             RegenerateSmartTrees();
+        }
+
+        private void InitDefaultFunctionalZones()
+        {
+            _functionalZones.Clear();
+            double halfW = _buildingWidthM / 2.0;
+            double halfL = _buildingLengthM / 2.0;
+            double southYTop = -halfL - 7.8;
+            double northY0 = halfL + 7.8;
+
+            double terrW = Math.Clamp(_buildingWidthM * 0.55, 9.0, 14.0);
+            double terrH = 6.5;
+            _functionalZones["TERRACE"] = new FunctionalZonePlacement
+            {
+                Key = "TERRACE",
+                X0 = -terrW / 2.0,
+                Y0 = southYTop - terrH,
+                W = terrW,
+                H = terrH
+            };
+
+            double plzW = 11.5;
+            double plzH = 7.5;
+            double px0 = Math.Max(halfW * 0.35 + 2.0, 8.0);
+            _functionalZones["PLAZA"] = new FunctionalZonePlacement
+            {
+                Key = "PLAZA",
+                X0 = px0,
+                Y0 = southYTop - plzH,
+                W = plzW,
+                H = plzH
+            };
+
+            // Детский уголок — рядом с входным сквером на южной/юго-восточной стороне
+            double kidW = 7.5;
+            double kidH = 6.0;
+            _functionalZones["PLAYGROUND"] = new FunctionalZonePlacement
+            {
+                Key = "PLAYGROUND",
+                X0 = px0 + plzW + 1.5,
+                Y0 = southYTop - kidH,
+                W = kidW,
+                H = kidH
+            };
+
+            double gpW = Math.Max(15.0, Math.Min(25.0, _buildingWidthM * 0.75));
+            double gpH = 5.2;
+            double gpY0 = southYTop - 8.5 - gpH;
+            _functionalZones["GUEST_PARKING"] = new FunctionalZonePlacement
+            {
+                Key = "GUEST_PARKING",
+                X0 = -gpW / 2.0,
+                Y0 = gpY0,
+                W = gpW,
+                H = gpH
+            };
+
+            // Хоздвор кухни — на западной стороне (на месте прежней детской площадки, рядом со служебным входом)
+            double dockW = 7.5;
+            double dockH = 9.0;
+            double dockY0 = -halfL + 0.5;
+            _functionalZones["SERVICE_DOCK"] = new FunctionalZonePlacement
+            {
+                Key = "SERVICE_DOCK",
+                X0 = -halfW - 8.2 - dockW,
+                Y0 = dockY0,
+                W = dockW,
+                H = dockH
+            };
+
+            // Стоянка персонала — вместе с хоздвором на западной стороне, сразу севернее хоздвора вдоль проезда
+            double spW = 5.5;
+            double spH = 10.0;
+            _functionalZones["STAFF_PARKING"] = new FunctionalZonePlacement
+            {
+                Key = "STAFF_PARKING",
+                X0 = -halfW - 8.2 - spW,
+                Y0 = dockY0 + dockH + 1.5,
+                W = spW,
+                H = spH
+            };
+
+            double wW = 5.5;
+            double wH = 3.5;
+            _functionalZones["WASTE"] = new FunctionalZonePlacement
+            {
+                Key = "WASTE",
+                X0 = -halfW - 7.5,
+                Y0 = northY0 + 1.0,
+                W = wW,
+                H = wH
+            };
+
+            double tpW = 4.5;
+            double tpH = 3.5;
+            _functionalZones["UTILITY"] = new FunctionalZonePlacement
+            {
+                Key = "UTILITY",
+                X0 = halfW + 8.5,
+                Y0 = 0.0,
+                W = tpW,
+                H = tpH
+            };
+        }
+
+        private void PruneTreesInsideRect(FunctionalZonePlacement z)
+        {
+            double pad = 0.8;
+            _trees.RemoveAll(t =>
+                t.Position.X >= z.X0 - pad && t.Position.X <= z.X0 + z.W + pad &&
+                t.Position.Y >= z.Y0 - pad && t.Position.Y <= z.Y0 + z.H + pad);
         }
 
         private void SetRectangularBoundary()
@@ -1619,7 +1770,22 @@ namespace RevitViewPlacer
                         }
                     }
 
-                    // 3. Проверяем захват дерева/кустарника для перетаскивания мышью
+                    // 3. Проверяем захват функциональной зоны генплана (хоздвор, парковки, сквер, детская, ТБО, ТП, веранда)
+                    string? hitFuncKey = FindHitFunctionalZoneKey(worldPt);
+                    if (hitFuncKey != null && _functionalZones.TryGetValue(hitFuncKey, out FunctionalZonePlacement? fz))
+                    {
+                        _dragStartSnapshot = CaptureState();
+                        _dragStartPoint = new Point2D(fz.X0, fz.Y0);
+                        _draggingFunctionalZoneKey = hitFuncKey;
+                        _draggingFunctionalZoneOffset = new Point2D(fz.X0 - worldPt.X, fz.Y0 - worldPt.Y);
+                        _hoveredFunctionalZoneKey = hitFuncKey;
+                        _canvas.Cursor = Cursors.SizeAll;
+                        _canvas.CaptureMouse();
+                        RedrawCanvas();
+                        return;
+                    }
+
+                    // 4. Проверяем захват дерева/кустарника для перетаскивания мышью
                     if (_chkPerimeterTrees?.IsChecked == true)
                     {
                         int hitTree = FindHitTreeIndex(screenPt, cx, cy);
@@ -1651,6 +1817,25 @@ namespace RevitViewPlacer
                 }
                 else
                 {
+                    // Правый клик по функциональной зоне поворачивает её на 90° вокруг центра!
+                    if (_currentTool == EditorTool.Select)
+                    {
+                        string? hitFuncKey = FindHitFunctionalZoneKey(worldPt);
+                        if (hitFuncKey != null && _functionalZones.TryGetValue(hitFuncKey, out FunctionalZonePlacement? fz))
+                        {
+                            PushUndoState();
+                            double centerX = fz.X0 + (fz.W / 2.0);
+                            double centerY = fz.Y0 + (fz.H / 2.0);
+                            (fz.W, fz.H) = (fz.H, fz.W);
+                            fz.X0 = Math.Round((centerX - (fz.W / 2.0)) * 10.0) / 10.0;
+                            fz.Y0 = Math.Round((centerY - (fz.H / 2.0)) * 10.0) / 10.0;
+                            PruneTreesInsideRect(fz);
+                            _toolPromptText.Text = $"Зона повёрнута на 90° ({fz.W:F1}×{fz.H:F1} м, Ctrl+Z — вернуть).";
+                            RedrawCanvas();
+                            return;
+                        }
+                    }
+
                     // Правый клик прямо по дереву мгновенно удаляет его!
                     if (_chkPerimeterTrees?.IsChecked == true)
                     {
@@ -1704,6 +1889,18 @@ namespace RevitViewPlacer
                 return;
             }
 
+            // Перетаскивание функциональной зоны мышью
+            if (_draggingFunctionalZoneKey != null &&
+                _functionalZones.TryGetValue(_draggingFunctionalZoneKey, out FunctionalZonePlacement? dragFz) &&
+                e.LeftButton == MouseButtonState.Pressed)
+            {
+                dragFz.X0 = Math.Round((_currentMouseMeters.X + _draggingFunctionalZoneOffset.X) * 10.0) / 10.0;
+                dragFz.Y0 = Math.Round((_currentMouseMeters.Y + _draggingFunctionalZoneOffset.Y) * 10.0) / 10.0;
+                _toolPromptText.Text = $"Перемещение зоны: X={dragFz.X0:F1} м, Y={dragFz.Y0:F1} м ({dragFz.W:F1}×{dragFz.H:F1} м). Отпустите ЛКМ для фиксации.";
+                RedrawCanvas();
+                return;
+            }
+
             // Перетаскивание дерева мышью
             if (_draggingTreeIndex >= 0 && _draggingTreeIndex < _trees.Count && e.LeftButton == MouseButtonState.Pressed)
             {
@@ -1746,6 +1943,16 @@ namespace RevitViewPlacer
             {
                 RedrawCanvas();
             }
+            else if (_currentTool == EditorTool.Select && e.LeftButton == MouseButtonState.Released && e.RightButton == MouseButtonState.Released)
+            {
+                string? hitKey = FindHitFunctionalZoneKey(_currentMouseMeters);
+                if (!string.Equals(hitKey, _hoveredFunctionalZoneKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    _hoveredFunctionalZoneKey = hitKey;
+                    _canvas.Cursor = hitKey != null ? Cursors.SizeAll : Cursors.Arrow;
+                    RedrawCanvas();
+                }
+            }
         }
 
         private void Canvas_MouseUp(object sender, MouseButtonEventArgs e)
@@ -1758,12 +1965,17 @@ namespace RevitViewPlacer
                 RedrawCanvas();
             }
 
-            if (_draggingBoundaryVertexIndex >= 0 || _draggingZone != null || _draggingTreeIndex >= 0)
+            if (_draggingBoundaryVertexIndex >= 0 || _draggingZone != null || _draggingTreeIndex >= 0 || _draggingFunctionalZoneKey != null)
             {
                 if (_dragStartSnapshot != null && _dragStartPoint != null)
                 {
                     Point2D? finalPoint = null;
-                    if (_draggingBoundaryVertexIndex >= 0 && _draggingBoundaryVertexIndex < _boundaryPoints.Count)
+                    if (_draggingFunctionalZoneKey != null && _functionalZones.TryGetValue(_draggingFunctionalZoneKey, out FunctionalZonePlacement? finalFz))
+                    {
+                        finalPoint = new Point2D(finalFz.X0, finalFz.Y0);
+                        PruneTreesInsideRect(finalFz);
+                    }
+                    else if (_draggingBoundaryVertexIndex >= 0 && _draggingBoundaryVertexIndex < _boundaryPoints.Count)
                     {
                         finalPoint = _boundaryPoints[_draggingBoundaryVertexIndex];
                     }
@@ -1793,7 +2005,9 @@ namespace RevitViewPlacer
                 _draggingZone = null;
                 _draggingZoneVertexIndex = -1;
                 _draggingTreeIndex = -1;
+                _draggingFunctionalZoneKey = null;
                 _canvas.ReleaseMouseCapture();
+                UpdateToolSelectionUI();
                 RedrawCanvas();
             }
             _lastDragPoint = null;
@@ -2032,6 +2246,7 @@ namespace RevitViewPlacer
                 UseCustomTreeList = true,
                 TreeDensityLevel = _cbTreeDensity?.SelectedIndex ?? 1,
                 Trees = (_chkPerimeterTrees?.IsChecked == true) ? _trees.Select(t => t.Clone()).ToList() : [],
+                FunctionalZones = _functionalZones.ToDictionary(kv => kv.Key, kv => kv.Value.Clone(), StringComparer.OrdinalIgnoreCase),
 
                 BuildingColor = new RevitColor(255, 255, 255),
                 AsphaltColor = GetSelectedAsphaltRevitColor(),
@@ -2228,7 +2443,7 @@ namespace RevitViewPlacer
                 EditorTool.DrawPaving => "Отрисовка тротуара/плитки: кликайте по углам пешеходной зоны (клик в зелёную точку или ПКМ — замкнуть).",
                 EditorTool.PlantTree => "Посадка озеленения: ЛКМ — посадить выбранное дерево/куст, ПКМ по дереву — удалить.",
                 EditorTool.EraseTree => "Ластик озеленения: кликайте или зажмите ЛКМ и проведите по деревьям, чтобы убрать лишние.",
-                _ => "Навигация: тяните вершины и деревья мышью, ПКМ по дереву — удалить, колесо — зум, Ctrl+Z — отмена."
+                _ => "Навигация: перетаскивайте мышью любые зоны генплана (ПКМ по зоне — повернуть на 90°), красные вершины и деревья. Колесо — зум, Ctrl+Z — отмена."
             };
         }
 
@@ -2522,6 +2737,7 @@ namespace RevitViewPlacer
                 _asphaltZones,
                 _pavingZones,
                 _trees,
+                _functionalZones,
                 _cbTreeDensity?.SelectedIndex ?? 1,
                 _chkTerrace?.IsChecked ?? true,
                 _chkFountainPlaza?.IsChecked ?? true,
@@ -2573,6 +2789,10 @@ namespace RevitViewPlacer
                     _pavingZones.Add(EditorHistoryState.CloneZone(z));
                 }
                 _trees = state.Trees.Select(t => t.Clone()).ToList();
+                if (state.FunctionalZones != null && state.FunctionalZones.Count > 0)
+                {
+                    _functionalZones = state.FunctionalZones.ToDictionary(kv => kv.Key, kv => kv.Value.Clone(), StringComparer.OrdinalIgnoreCase);
+                }
                 if (_cbTreeDensity != null) _cbTreeDensity.SelectedIndex = state.TreeDensityLevel;
 
                 if (_chkTerrace != null) _chkTerrace.IsChecked = state.IncludeTerrace;
@@ -2725,108 +2945,56 @@ namespace RevitViewPlacer
             RedrawCanvas();
         }
 
-        private List<(double X0, double Y0, double W, double H, WpfBrush Fill, WpfBrush Stroke, string Label)> ComputeActiveFunctionalZoneRects()
+        private List<(string Key, double X0, double Y0, double W, double H, WpfBrush Fill, WpfBrush Stroke, string Label)> ComputeActiveFunctionalZoneRects()
         {
-            List<(double X0, double Y0, double W, double H, WpfBrush Fill, WpfBrush Stroke, string Label)> list = [];
-            double halfW = _buildingWidthM / 2.0;
-            double halfL = _buildingLengthM / 2.0;
-
-            // Южный фасад (парадный): раскладываем веранду, сквер и гостевую парковку без взаимного наложения
-            double southYTop = -halfL - 7.8;
-
-            if (_chkTerrace?.IsChecked == true)
+            if (_functionalZones.Count == 0)
             {
-                double terrW = Math.Clamp(_buildingWidthM * 0.55, 9.0, 14.0);
-                double terrH = 6.5;
-                list.Add((-terrW / 2.0, southYTop - terrH, terrW, terrH,
-                    new WpfSolidColorBrush(WpfColor.FromArgb(220, 245, 230, 211)),
-                    new WpfSolidColorBrush(WpfColor.FromRgb(180, 83, 9)),
-                    "☕ Летняя веранда (№ 2)"));
+                InitDefaultFunctionalZones();
             }
 
-            if (_chkFountainPlaza?.IsChecked == true)
+            List<(string Key, double X0, double Y0, double W, double H, WpfBrush Fill, WpfBrush Stroke, string Label)> list = [];
+
+            void AddIfActive(CheckBox? chk, string key, WpfColor fillCol, WpfColor strokeCol, string label)
             {
-                double plzW = 11.5;
-                double plzH = 7.5;
-                double px0 = Math.Max(halfW * 0.35 + 2.0, 8.0);
-                list.Add((px0, southYTop - plzH, plzW, plzH,
-                    new WpfSolidColorBrush(WpfColor.FromArgb(205, 224, 242, 254)),
-                    new WpfSolidColorBrush(WpfColor.FromRgb(2, 132, 199)),
-                    "⛲ Входной сквер (№ 3)"));
+                if (chk?.IsChecked != true) return;
+                if (!_functionalZones.TryGetValue(key, out FunctionalZonePlacement? z)) return;
+                list.Add((key, z.X0, z.Y0, z.W, z.H, new WpfSolidColorBrush(fillCol), new WpfSolidColorBrush(strokeCol), label));
             }
 
-            if (_chkGuestParking?.IsChecked == true)
-            {
-                double gpW = Math.Max(15.0, Math.Min(25.0, _buildingWidthM * 0.75));
-                double gpH = 5.2;
-                double gpY0 = southYTop - 8.5 - gpH;
-                list.Add((-gpW / 2.0, gpY0, gpW, gpH,
-                    new WpfSolidColorBrush(WpfColor.FromArgb(215, 71, 85, 105)),
-                    new WpfSolidColorBrush(WpfColor.FromRgb(248, 250, 252)),
-                    "🅿️ Гостевая стоянка (№ 4)"));
-            }
-
-            if (_chkPlayground?.IsChecked == true)
-            {
-                double kidW = 7.5;
-                double kidH = 6.0;
-                list.Add((-halfW - 8.2 - kidW, -halfL, kidW, kidH,
-                    new WpfSolidColorBrush(WpfColor.FromArgb(205, 254, 240, 138)),
-                    new WpfSolidColorBrush(WpfColor.FromRgb(202, 138, 4)),
-                    "🎠 Детский уголок (№ 7)"));
-            }
-
-            // Северный / тыловой фасад: хоздвор, ТБО, служебная стоянка и ТП без наложений
-            double northY0 = halfL + 7.8;
-
-            if (_chkServiceDock?.IsChecked == true)
-            {
-                double dockW = 9.0;
-                double dockH = 6.8;
-                list.Add((-dockW / 2.0, northY0, dockW, dockH,
-                    new WpfSolidColorBrush(WpfColor.FromArgb(210, 203, 213, 225)),
-                    new WpfSolidColorBrush(WpfColor.FromRgb(71, 85, 105)),
-                    "🚚 Хоздвор кухни (№ 5)"));
-            }
-
-            if (_chkWasteSite?.IsChecked == true)
-            {
-                double wW = 5.5;
-                double wH = 3.5;
-                list.Add((-halfW - 7.5, northY0 + 1.0, wW, wH,
-                    new WpfSolidColorBrush(WpfColor.FromArgb(210, 254, 202, 202)),
-                    new WpfSolidColorBrush(WpfColor.FromRgb(220, 38, 38)),
-                    "🗑️ ТБО (№ 6)"));
-            }
-
-            if (_chkStaffParking?.IsChecked == true)
-            {
-                double spW = 10.0;
-                double spH = 5.0;
-                list.Add((5.5, northY0 + 0.5, spW, spH,
-                    new WpfSolidColorBrush(WpfColor.FromArgb(210, 100, 116, 139)),
-                    new WpfSolidColorBrush(WpfColor.FromRgb(241, 245, 249)),
-                    "🚙 Стоянка перс. (№ 9)"));
-            }
-
-            if (_chkUtilityBlock?.IsChecked == true)
-            {
-                double tpW = 4.5;
-                double tpH = 3.5;
-                list.Add((halfW + 8.5, 0.0, tpW, tpH,
-                    new WpfSolidColorBrush(WpfColor.FromArgb(210, 226, 232, 240)),
-                    new WpfSolidColorBrush(WpfColor.FromRgb(71, 85, 105)),
-                    "⚡ ТП / блок (№ 8)"));
-            }
+            AddIfActive(_chkTerrace, "TERRACE", WpfColor.FromArgb(220, 245, 230, 211), WpfColor.FromRgb(180, 83, 9), "☕ Летняя веранда (№ 2)");
+            AddIfActive(_chkFountainPlaza, "PLAZA", WpfColor.FromArgb(205, 224, 242, 254), WpfColor.FromRgb(2, 132, 199), "⛲ Входной сквер (№ 3)");
+            AddIfActive(_chkGuestParking, "GUEST_PARKING", WpfColor.FromArgb(215, 71, 85, 105), WpfColor.FromRgb(248, 250, 252), "🅿️ Гостевая стоянка (№ 4)");
+            AddIfActive(_chkPlayground, "PLAYGROUND", WpfColor.FromArgb(205, 254, 240, 138), WpfColor.FromRgb(202, 138, 4), "🎠 Детский уголок (№ 7)");
+            AddIfActive(_chkServiceDock, "SERVICE_DOCK", WpfColor.FromArgb(210, 203, 213, 225), WpfColor.FromRgb(71, 85, 105), "🚚 Хоздвор кухни (№ 5)");
+            AddIfActive(_chkWasteSite, "WASTE", WpfColor.FromArgb(210, 254, 202, 202), WpfColor.FromRgb(220, 38, 38), "🗑️ ТБО (№ 6)");
+            AddIfActive(_chkStaffParking, "STAFF_PARKING", WpfColor.FromArgb(210, 100, 116, 139), WpfColor.FromRgb(241, 245, 249), "🚙 Стоянка перс. (№ 9)");
+            AddIfActive(_chkUtilityBlock, "UTILITY", WpfColor.FromArgb(210, 226, 232, 240), WpfColor.FromRgb(71, 85, 105), "⚡ ТП / блок (№ 8)");
 
             return list;
+        }
+
+        private string? FindHitFunctionalZoneKey(Point2D worldPt)
+        {
+            var active = ComputeActiveFunctionalZoneRects();
+            for (int i = active.Count - 1; i >= 0; i--)
+            {
+                var z = active[i];
+                if (worldPt.X >= z.X0 && worldPt.X <= z.X0 + z.W &&
+                    worldPt.Y >= z.Y0 && worldPt.Y <= z.Y0 + z.H)
+                {
+                    return z.Key;
+                }
+            }
+            return null;
         }
 
         private void DrawFunctionalZonesPreview(double cx, double cy)
         {
             foreach (var z in ComputeActiveFunctionalZoneRects())
             {
-                DrawPreviewRectZone(z.X0, z.Y0, z.W, z.H, cx, cy, z.Fill, z.Stroke, z.Label);
+                bool isHighlighted = string.Equals(z.Key, _draggingFunctionalZoneKey, StringComparison.OrdinalIgnoreCase) ||
+                                     string.Equals(z.Key, _hoveredFunctionalZoneKey, StringComparison.OrdinalIgnoreCase);
+                DrawPreviewRectZone(z.X0, z.Y0, z.W, z.H, cx, cy, z.Fill, z.Stroke, z.Label, isHighlighted);
             }
 
             // Деревья и кустарники (интерактивные)
@@ -2937,7 +3105,7 @@ namespace RevitViewPlacer
             }
         }
 
-        private void DrawPreviewRectZone(double x0, double y0, double w, double h, double cx, double cy, WpfBrush fill, WpfBrush stroke, string label)
+        private void DrawPreviewRectZone(double x0, double y0, double w, double h, double cx, double cy, WpfBrush fill, WpfBrush stroke, string label, bool isHighlighted = false)
         {
             List<Point2D> pts =
             [
@@ -2947,11 +3115,13 @@ namespace RevitViewPlacer
                 new Point2D(x0, y0 + h)
             ];
 
+            WpfBrush activeStroke = isHighlighted ? new WpfSolidColorBrush(WpfColor.FromRgb(37, 99, 235)) : stroke;
             WpfPolygon poly = new WpfPolygon
             {
                 Fill = fill,
-                Stroke = stroke,
-                StrokeThickness = 1.4,
+                Stroke = activeStroke,
+                StrokeThickness = isHighlighted ? 2.6 : 1.4,
+                StrokeDashArray = isHighlighted ? new DoubleCollection([4, 2]) : null,
                 IsHitTestVisible = false
             };
             foreach (Point2D p in pts)
@@ -2960,16 +3130,40 @@ namespace RevitViewPlacer
             }
             _canvas.Children.Add(poly);
 
+            if (isHighlighted)
+            {
+                foreach (Point2D p in pts)
+                {
+                    System.Windows.Point sp = WorldToScreen(p, cx, cy);
+                    System.Windows.Shapes.Rectangle handle = new System.Windows.Shapes.Rectangle
+                    {
+                        Width = 6,
+                        Height = 6,
+                        Fill = Brushes.White,
+                        Stroke = activeStroke,
+                        StrokeThickness = 1.5,
+                        IsHitTestVisible = false
+                    };
+                    Canvas.SetLeft(handle, sp.X - 3.0);
+                    Canvas.SetTop(handle, sp.Y - 3.0);
+                    _canvas.Children.Add(handle);
+                }
+            }
+
             Point2D centerPt = new Point2D(x0 + (w / 2.0), y0 + (h / 2.0));
             System.Windows.Point scPt = WorldToScreen(centerPt, cx, cy);
 
+            WpfBrush labelFg = stroke is WpfSolidColorBrush scb && ((scb.Color.R + scb.Color.G + scb.Color.B) / 3 > 190)
+                ? new WpfSolidColorBrush(WpfColor.FromRgb(30, 41, 59))
+                : stroke;
+
             Border badge = new Border
             {
-                Background = new WpfSolidColorBrush(WpfColor.FromArgb(220, 255, 255, 255)),
-                BorderBrush = stroke,
-                BorderThickness = new Thickness(1),
+                Background = new WpfSolidColorBrush(WpfColor.FromArgb(235, 255, 255, 255)),
+                BorderBrush = activeStroke,
+                BorderThickness = new Thickness(isHighlighted ? 1.5 : 1.0),
                 CornerRadius = new CornerRadius(3),
-                Padding = new Thickness(4, 1, 4, 1),
+                Padding = new Thickness(5, 1.5, 5, 1.5),
                 IsHitTestVisible = false
             };
             badge.Child = new TextBlock
@@ -2977,10 +3171,11 @@ namespace RevitViewPlacer
                 Text = label,
                 FontSize = 9.0,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = stroke
+                Foreground = labelFg
             };
-            Canvas.SetLeft(badge, scPt.X - 35);
-            Canvas.SetTop(badge, scPt.Y - 8);
+            badge.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
+            Canvas.SetLeft(badge, scPt.X - (badge.DesiredSize.Width / 2.0));
+            Canvas.SetTop(badge, scPt.Y - (badge.DesiredSize.Height / 2.0));
             _canvas.Children.Add(badge);
         }
     }

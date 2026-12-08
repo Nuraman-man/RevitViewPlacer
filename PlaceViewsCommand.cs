@@ -639,12 +639,12 @@ namespace RevitViewPlacer
 
                             ViewSchedule? levelRoomSchedule = GetOrCreateRoomScheduleForLevel(doc, viewLevel, targetSheet);
 
-                            ScheduleSheetInstance? matchingSchedInstance = null;
+                            List<ScheduleSheetInstance> matchingSchedInstances = [];
                             foreach (ScheduleSheetInstance si in existingScheds)
                             {
                                 if (levelRoomSchedule != null && si.ScheduleId == levelRoomSchedule.Id)
                                 {
-                                    matchingSchedInstance = si;
+                                    matchingSchedInstances.Add(si);
                                 }
                                 else
                                 {
@@ -653,14 +653,17 @@ namespace RevitViewPlacer
                                 }
                             }
 
-                            if (matchingSchedInstance != null)
+                            if (levelRoomSchedule != null)
                             {
-                                schedWidthMm = Math.Max(185.0, RepositionExistingScheduleAboveStamp(doc, targetSheet, matchingSchedInstance, originX, originY));
-                            }
-                            else if (levelRoomSchedule != null)
-                            {
-                                double placedW = PlaceScheduleAboveStamp(doc, targetSheet, levelRoomSchedule, originX, originY);
-                                if (placedW > 0)
+                                bool wasNew = matchingSchedInstances.Count == 0;
+                                double placedW = PlaceOrUpdateScheduleAboveStamp(
+                                    doc,
+                                    targetSheet,
+                                    levelRoomSchedule,
+                                    matchingSchedInstances,
+                                    originX,
+                                    originY);
+                                if (wasNew && placedW > 0)
                                 {
                                     placedRoomSchedulesCount++;
                                 }
@@ -1137,12 +1140,12 @@ namespace RevitViewPlacer
                     : null;
 
                 double schedWidthMm = 0.0;
-                ScheduleSheetInstance? matchingInstance = null;
+                List<ScheduleSheetInstance> matchingInstances = [];
                 foreach (ScheduleSheetInstance si in sheetSchedules)
                 {
                     if (sheetRoomSchedule != null && si.ScheduleId == sheetRoomSchedule.Id)
                     {
-                        matchingInstance = si;
+                        matchingInstances.Add(si);
                     }
                     else
                     {
@@ -1150,13 +1153,9 @@ namespace RevitViewPlacer
                     }
                 }
 
-                if (matchingInstance != null)
+                if (sheetRoomSchedule != null)
                 {
-                    schedWidthMm = RepositionExistingScheduleAboveStamp(doc, sheet, matchingInstance, originX, originY);
-                }
-                else if (sheetRoomSchedule != null)
-                {
-                    schedWidthMm = PlaceScheduleAboveStamp(doc, sheet, sheetRoomSchedule, originX, originY);
+                    schedWidthMm = PlaceOrUpdateScheduleAboveStamp(doc, sheet, sheetRoomSchedule, matchingInstances, originX, originY);
                 }
                 else if (viewports.Any(vp => doc.GetElement(vp.ViewId) is View v && v.ViewType == ViewType.Section))
                 {
@@ -2254,6 +2253,149 @@ namespace RevitViewPlacer
         // =========================================================================
         // ВСПОМОГАТЕЛЬНЫЕ МЕТОДЫ РАЗМЕЩЕНИЯ НА ЛИСТАХ И ЭКСПЛИКАЦИИ ПОМЕЩЕНИЙ
         // =========================================================================
+
+        private static double PlaceOrUpdateScheduleAboveStamp(
+            Document doc,
+            ViewSheet sheet,
+            ViewSchedule schedule,
+            List<ScheduleSheetInstance> existingInstances,
+            double originX,
+            double originY)
+        {
+            try
+            {
+                double targetRightX = originX + ((SheetWidthMm - MarginRightMm - 2.0) * MmToFeet);
+                double targetBottomY = originY + ((MarginBottomFrameMm + StampHeightMm + 2.0) * MmToFeet);
+                double topLimitY = originY + ((SheetHeightMm - MarginTopMm - 2.0) * MmToFeet);
+                double maxAvailHeightFt = Math.Max(50.0 * MmToFeet, topLimitY - targetBottomY);
+
+                // Если спецификация уже размещена в другом листе, создаем независимую копию для этого листа
+                ViewSchedule activeSchedule = schedule;
+                if (existingInstances.Count == 0)
+                {
+                    bool usedElsewhere = new FilteredElementCollector(doc)
+                        .OfClass(typeof(ScheduleSheetInstance))
+                        .Cast<ScheduleSheetInstance>()
+                        .Any(si => !si.IsTitleblockRevisionSchedule && si.ScheduleId == schedule.Id && si.OwnerViewId != sheet.Id);
+                    if (usedElsewhere)
+                    {
+                        ElementId dupId = schedule.Duplicate(ViewDuplicateOption.Duplicate);
+                        activeSchedule = (ViewSchedule)doc.GetElement(dupId);
+                        AssignUniqueViewName(doc, activeSchedule, $"{schedule.Name} ({sheet.SheetNumber})");
+                    }
+                }
+
+                // Сначала удаляем старые сегменты на листе и сбрасываем разбиение для точного замера полной высоты
+                foreach (ScheduleSheetInstance old in existingInstances)
+                {
+                    if (old.IsValidObject)
+                    {
+                        try { doc.Delete(old.Id); } catch { }
+                    }
+                }
+                while (activeSchedule.GetSegmentCount() > 1)
+                {
+                    try { activeSchedule.DeleteSegment(activeSchedule.GetSegmentCount() - 1); } catch { break; }
+                }
+                doc.Regenerate();
+
+                ScheduleSheetInstance single = ScheduleSheetInstance.Create(doc, sheet.Id, activeSchedule.Id, XYZ.Zero);
+                doc.Regenerate();
+
+                BoundingBoxXYZ? box = single.get_BoundingBox(sheet);
+                if (box == null)
+                {
+                    return 135.0;
+                }
+
+                double fullHeightFt = Math.Abs(box.Max.Y - box.Min.Y);
+                double fullWidthFt = Math.Abs(box.Max.X - box.Min.X);
+
+                // Если экспликация помещается по высоте над штампом — ставим единым столбцом
+                if (fullHeightFt <= maxAvailHeightFt)
+                {
+                    XYZ moveVector = new XYZ(targetRightX - box.Max.X, targetBottomY - box.Min.Y, 0.0);
+                    ElementTransformUtils.MoveElement(doc, single.Id, moveVector);
+                    return UnitUtils.ConvertFromInternalUnits(fullWidthFt, UnitTypeId.Millimeters);
+                }
+
+                // Экспликация не помещается по высоте -> сжимаем 3 колонки по ГОСТ и разбиваем на 2 (или 3) столбца рядом над штампом
+                ScheduleDefinition def = activeSchedule.Definition;
+                double[] compactWidthsMm = [10.0, 58.0, 23.0];
+                string[] compactHeaders = ["№", "Наименование", "Площадь, м²"];
+                int visColIdx = 0;
+                for (int i = 0; i < def.GetFieldCount(); i++)
+                {
+                    ScheduleField f = def.GetField(i);
+                    if (!f.IsHidden && visColIdx < compactWidthsMm.Length)
+                    {
+                        try
+                        {
+                            f.ColumnHeading = compactHeaders[visColIdx];
+                            f.SheetColumnWidth = compactWidthsMm[visColIdx] * MmToFeet;
+                        }
+                        catch { }
+                        visColIdx++;
+                    }
+                }
+                doc.Regenerate();
+
+                BoundingBoxXYZ? compactBox = single.get_BoundingBox(sheet);
+                double compactHeightFt = compactBox != null ? Math.Abs(compactBox.Max.Y - compactBox.Min.Y) : fullHeightFt;
+                int segCount = Math.Clamp((int)Math.Ceiling(compactHeightFt / (maxAvailHeightFt * 0.88)), 2, 3);
+
+                documentDeleteSafe(doc, single.Id);
+                activeSchedule.Split(segCount);
+                doc.Regenerate();
+
+                int actualSegCount = Math.Max(1, activeSchedule.GetSegmentCount());
+                List<ScheduleSheetInstance> segInstances = [];
+                for (int sIdx = 0; sIdx < actualSegCount; sIdx++)
+                {
+                    segInstances.Add(ScheduleSheetInstance.Create(doc, sheet.Id, activeSchedule.Id, XYZ.Zero, sIdx));
+                }
+                doc.Regenerate();
+
+                List<BoundingBoxXYZ?> segBoxes = segInstances.Select(si => (BoundingBoxXYZ?)si.get_BoundingBox(sheet)).ToList();
+                double maxSegH = segBoxes.Where(b => b != null).Select(b => Math.Abs(b!.Max.Y - b.Min.Y)).DefaultIfEmpty(0.0).Max();
+                double targetTopY = Math.Min(topLimitY, targetBottomY + maxSegH);
+                double gapFt = 2.0 * MmToFeet;
+
+                // Выравниваем сегменты справа налево с единой линией верха шапок (по ГОСТ 21.501)
+                double curRightX = targetRightX;
+                for (int sIdx = actualSegCount - 1; sIdx >= 0; sIdx--)
+                {
+                    BoundingBoxXYZ? sb = segBoxes[sIdx];
+                    if (sb == null) continue;
+                    double w = Math.Abs(sb.Max.X - sb.Min.X);
+                    ElementTransformUtils.MoveElement(doc, segInstances[sIdx].Id, new XYZ(curRightX - sb.Max.X, targetTopY - sb.Max.Y, 0.0));
+                    curRightX -= (w + gapFt);
+                }
+                doc.Regenerate();
+
+                BoundingBoxXYZ? firstBox = segInstances[0].get_BoundingBox(sheet);
+                BoundingBoxXYZ? lastBox = segInstances[actualSegCount - 1].get_BoundingBox(sheet);
+                double totalSpanFt = (firstBox != null && lastBox != null)
+                    ? Math.Abs(lastBox.Max.X - firstBox.Min.X)
+                    : 185.0 * MmToFeet;
+
+                return UnitUtils.ConvertFromInternalUnits(totalSpanFt, UnitTypeId.Millimeters);
+            }
+            catch
+            {
+                return 0.0;
+            }
+        }
+
+        private static void documentDeleteSafe(Document doc, ElementId id)
+        {
+            try
+            {
+                Element? e = doc.GetElement(id);
+                if (e != null && e.IsValidObject) doc.Delete(id);
+            }
+            catch { }
+        }
 
         private static double PlaceScheduleRightAboveStamp(
             Document doc,

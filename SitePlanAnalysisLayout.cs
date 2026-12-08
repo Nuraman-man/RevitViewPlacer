@@ -1138,6 +1138,49 @@ namespace RevitViewPlacer
             List<XYZ> sitePoly = siteBoundaryLoop.Select(c => c.GetEndPoint(0)).ToList();
             SiteLayoutPlanner planner = new SiteLayoutPlanner(ring, sitePoly, 1.0 * OneMeter, 1.5 * OneMeter);
 
+            // Если пользователь задал или перетащил функциональные зоны в редакторе — сначала резервируем их в планировщике,
+            // чтобы автоматические въезды и остальные зоны никогда не накладывались на пользовательскую расстановку.
+            Dictionary<string, Rect2> customZoneRects = new(StringComparer.OrdinalIgnoreCase);
+            if (editorConfig?.FunctionalZones != null && editorConfig.FunctionalZones.Count > 0)
+            {
+                bool IsZoneEnabled(string k) => k.ToUpperInvariant() switch
+                {
+                    "TERRACE" => incTerrace,
+                    "PLAZA" => incPlaza,
+                    "GUEST_PARKING" => incGuestParking,
+                    "SERVICE_DOCK" => incDock,
+                    "WASTE" => incWaste,
+                    "PLAYGROUND" => incKids,
+                    "UTILITY" => incTP,
+                    "STAFF_PARKING" => incStaffParking,
+                    _ => false
+                };
+
+                foreach (var kv in editorConfig.FunctionalZones)
+                {
+                    if (!IsZoneEnabled(kv.Key)) continue;
+                    FunctionalZonePlacement zp = kv.Value;
+                    if (zp == null || zp.W <= 0.1 || zp.H <= 0.1) continue;
+
+                    Rect2 cr = new Rect2(
+                        building.CenterX + (zp.X0 * OneMeter),
+                        building.CenterY + (zp.Y0 * OneMeter),
+                        building.CenterX + ((zp.X0 + zp.W) * OneMeter),
+                        building.CenterY + ((zp.Y0 + zp.H) * OneMeter));
+                    customZoneRects[kv.Key] = cr;
+                    planner.Occupied.Add(cr);
+                }
+            }
+
+            Rect2? GetCustomZone(string key) => customZoneRects.TryGetValue(key, out Rect2 r) ? r : null;
+
+            BuildingSide ParkingOrientationForRect(Rect2 r)
+            {
+                if (r.W >= r.H)
+                    return r.CenterY >= ring.CenterY ? BuildingSide.North : BuildingSide.South;
+                return r.CenterX >= ring.CenterX ? BuildingSide.East : BuildingSide.West;
+            }
+
             // --- Входы по анализу модели ---
             SiteDoorInfo mainDoor = analysis.MainDoor
                 ?? CreateSyntheticDoor(building, BuildingSide.South, baseZ, "главный вход (дверь не найдена)");
@@ -1176,12 +1219,12 @@ namespace RevitViewPlacer
                     "служебного входа", extraWalkways);
             }
 
-            // === № 3: Входная группа со сквером и фонтаном — напротив главного входа ===
+            // === № 3: Входная группа со сквером и фонтаном — напротив главного входа (или по координате из редактора) ===
             Rect2? plaza = null;
             double plazaAreaM2 = 0.0;
             if (incPlaza)
             {
-                plaza = planner.Place(mainDoor.FacadePoint, mainDoor.Side, 12.0 * OneMeter, 8.0 * OneMeter, 0.0);
+                plaza = GetCustomZone("PLAZA") ?? planner.Place(mainDoor.FacadePoint, mainDoor.Side, 12.0 * OneMeter, 8.0 * OneMeter, 0.0);
                 if (plaza is Rect2 pz)
                 {
                     CreateZoneSlabWithCurb(doc, siteCatId, pz, baseZ, materials.PavingTileMaterialId, 150.0 * MmToFeet,
@@ -1191,7 +1234,7 @@ namespace RevitViewPlacer
                     AddDirectShape(doc, siteCatId, CreateFountainSolid(fountainPt, fr, materials), "ГП_3D: Фонтан входного сквера", "ГП-МАФ");
 
                     List<GeometryObject> benches = [];
-                    bool horiz = mainDoor.Side is BuildingSide.South or BuildingSide.North;
+                    bool horiz = pz.W >= pz.H;
                     if (horiz)
                     {
                         benches.AddRange(CreateBenchSolid(new XYZ(pz.MinX + (1200.0 * MmToFeet), pz.CenterY, baseZ - (100.0 * MmToFeet)), Math.PI / 2.0, materials));
@@ -1209,14 +1252,14 @@ namespace RevitViewPlacer
                 }
             }
 
-            // === № 2: Летняя веранда — у фасада обеденного зала (если включена в редакторе) ===
+            // === № 2: Летняя веранда — у фасада обеденного зала (или по координате из редактора) ===
             Rect2? terrace = null;
             double terraceAreaM2 = 0.0;
             if (incTerrace)
             {
                 double sideLen = terrSide is BuildingSide.South or BuildingSide.North ? building.W : building.H;
                 double terrAlong = Math.Clamp(sideLen * 0.6, 9.0 * OneMeter, 16.0 * OneMeter);
-                terrace = planner.Place(terrAnchor, terrSide, terrAlong, 7.0 * OneMeter, 0.0);
+                terrace = GetCustomZone("TERRACE") ?? planner.Place(terrAnchor, terrSide, terrAlong, 7.0 * OneMeter, 0.0);
                 if (terrace is Rect2 tr)
                 {
                     CreateZoneSlabWithCurb(doc, siteCatId, tr, baseZ, materials.WoodBenchMaterialId, 190.0 * MmToFeet,
@@ -1233,28 +1276,32 @@ namespace RevitViewPlacer
                     }
                     AddDirectShape(doc, siteCatId, dining, "ГП_3D: Столики летней веранды", "ГП-МАФ");
 
-                    double terrAlongCoord = terrSide is BuildingSide.South or BuildingSide.North ? tr.CenterX : tr.CenterY;
-                    CreateRingCrossing(doc, siteCatId, terrSide, terrAlongCoord, building, ring, 3000.0 * MmToFeet, baseZ, materials,
+                    BuildingSide trActualSide = SideOfRectRelativeToRing(tr, ring);
+                    double terrAlongCoord = trActualSide is BuildingSide.South or BuildingSide.North ? tr.CenterX : tr.CenterY;
+                    CreateRingCrossing(doc, siteCatId, trActualSide, terrAlongCoord, building, ring, 3000.0 * MmToFeet, baseZ, materials,
                         "ГП_3D: Пешеходный переход от зала к веранде");
 
                     terraceAreaM2 = tr.AreaM2;
                 }
             }
 
-            // === № 7: Детский уголок — рядом с верандой (если включен в редакторе) ===
+            // === № 7: Детский уголок — рядом со сквером (или по координате из редактора) ===
             Rect2? kids = null;
             double kidsAreaM2 = 0.0;
             if (incKids)
             {
-                XYZ kidsAnchor = terrace?.Center(baseZ) ?? terrAnchor;
-                kids = planner.Place(kidsAnchor, terrSide, 7.5 * OneMeter, 6.0 * OneMeter, 0.0);
+                XYZ kidsAnchor = plaza?.Center(baseZ) ?? terrace?.Center(baseZ) ?? mainDoor.FacadePoint;
+                BuildingSide kidsSide = plaza is Rect2 pzr ? SideOfRectRelativeToRing(pzr, ring) : mainDoor.Side;
+                kids = GetCustomZone("PLAYGROUND") ?? planner.Place(kidsAnchor, kidsSide, 7.5 * OneMeter, 6.0 * OneMeter, 0.0);
                 if (kids is Rect2 kr)
                 {
                     CreateZoneSlabWithCurb(doc, siteCatId, kr, baseZ, materials.PlaygroundYellowMaterialId, 150.0 * MmToFeet,
                         "ГП_3D: Детский игровой уголок ресторана", "7");
                     List<GeometryObject> maf = [];
+                    double sbW = Math.Min(2200.0 * MmToFeet, Math.Max(800.0 * MmToFeet, kr.W - (1600.0 * MmToFeet)));
+                    double sbH = Math.Min(2200.0 * MmToFeet, Math.Max(800.0 * MmToFeet, kr.H - (1600.0 * MmToFeet)));
                     maf.Add(GeometryCreationUtilities.CreateExtrusionGeometry(
-                        [CreateRectangleLoop(kr.MinX + (700.0 * MmToFeet), kr.MinY + (700.0 * MmToFeet), kr.MinX + (2900.0 * MmToFeet), kr.MinY + (2900.0 * MmToFeet), baseZ - (100.0 * MmToFeet))],
+                        [CreateRectangleLoop(kr.MinX + (700.0 * MmToFeet), kr.MinY + (700.0 * MmToFeet), kr.MinX + (700.0 * MmToFeet) + sbW, kr.MinY + (700.0 * MmToFeet) + sbH, baseZ - (100.0 * MmToFeet))],
                         XYZ.BasisZ, 250.0 * MmToFeet, new SolidOptions(materials.WoodBenchMaterialId, ElementId.InvalidElementId)));
                     maf.AddRange(CreateBenchSolid(new XYZ(kr.MaxX - (800.0 * MmToFeet), kr.CenterY, baseZ - (100.0 * MmToFeet)), Math.PI / 2.0, materials));
                     AddDirectShape(doc, siteCatId, maf, "ГП_3D: Песочница и скамейка детского уголка", "ГП-МАФ");
@@ -1262,22 +1309,28 @@ namespace RevitViewPlacer
                 }
             }
 
-            // === № 4: Гостевая автостоянка — у главного входа (если включена в редакторе) ===
+            // === № 4: Гостевая автостоянка — у главного входа (или по координате из редактора) ===
             int guestSpots = 0;
             Rect2? guest = null;
             double guestAreaM2 = 0.0;
             if (incGuestParking)
             {
-                guestSpots = Math.Clamp((int)Math.Round(seats / 5.0), 6, 14);
-                for (int n = guestSpots; n >= 4 && guest == null; n -= 2)
+                guest = GetCustomZone("GUEST_PARKING");
+                if (guest == null)
                 {
-                    guest = planner.Place(mainDoor.FacadePoint, mainDoor.Side, n * ParkingSpotWidthMm * MmToFeet, ParkingSpotLengthMm * MmToFeet, 0.0);
-                    if (guest != null) guestSpots = n;
+                    guestSpots = Math.Clamp((int)Math.Round(seats / 5.0), 6, 14);
+                    for (int n = guestSpots; n >= 4 && guest == null; n -= 2)
+                    {
+                        guest = planner.Place(mainDoor.FacadePoint, mainDoor.Side, n * ParkingSpotWidthMm * MmToFeet, ParkingSpotLengthMm * MmToFeet, 0.0);
+                        if (guest != null) guestSpots = n;
+                    }
                 }
 
                 if (guest is Rect2 gr)
                 {
-                    BuildingSide gSide = SideOfRectRelativeToRing(gr, ring);
+                    BuildingSide gSide = customZoneRects.ContainsKey("GUEST_PARKING")
+                        ? ParkingOrientationForRect(gr)
+                        : SideOfRectRelativeToRing(gr, ring);
                     int fitted = Math.Max(1, (int)Math.Floor(((gSide is BuildingSide.South or BuildingSide.North) ? gr.W : gr.H) / (ParkingSpotWidthMm * MmToFeet) + 1e-6));
                     guestSpots = fitted;
                     CreateParkingLotOnRect(doc, siteCatId, gr, gSide, guestSpots, baseZ, materials, "ГП_3D: Гостевая автостоянка у главного входа");
@@ -1309,12 +1362,12 @@ namespace RevitViewPlacer
                 extraDriveways.Add(md.ToLoop(baseZ));
             }
 
-            // === № 5: Хоздвор и дебаркадер кухни — у служебного входа (если включен в редакторе) ===
+            // === № 5: Хоздвор и дебаркадер кухни — у служебного входа (или по координате из редактора) ===
             Rect2? dock = null;
             double dockAreaM2 = 0.0;
             if (incDock)
             {
-                dock = planner.Place(serviceDoor.FacadePoint, serviceDoor.Side, 9.0 * OneMeter, 7.0 * OneMeter, 0.0);
+                dock = GetCustomZone("SERVICE_DOCK") ?? planner.Place(serviceDoor.FacadePoint, serviceDoor.Side, 9.0 * OneMeter, 7.0 * OneMeter, 0.0);
                 if (dock is Rect2 dr)
                 {
                     Create3DExtrusionDirectShape(doc, siteCatId, [dr.ToLoop(baseZ - (450.0 * MmToFeet))], 200.0 * MmToFeet, materials.AsphaltMaterialId,
@@ -1326,13 +1379,14 @@ namespace RevitViewPlacer
             }
 
             XYZ serviceAnchor = dock?.Center(baseZ) ?? serviceDoor.FacadePoint;
+            BuildingSide serviceZoneSide = dock is Rect2 dockR ? SideOfRectRelativeToRing(dockR, ring) : serviceDoor.Side;
 
-            // === № 6: Площадка ТБО — у хоздвора (если включена в редакторе) ===
+            // === № 6: Площадка ТБО — у хоздвора (или по координате из редактора) ===
             Rect2? waste = null;
             double wasteAreaM2 = 0.0;
             if (incWaste)
             {
-                waste = planner.Place(serviceAnchor, serviceDoor.Side, 5.5 * OneMeter, 3.5 * OneMeter, 0.0);
+                waste = GetCustomZone("WASTE") ?? planner.Place(serviceAnchor, serviceZoneSide, 5.5 * OneMeter, 3.5 * OneMeter, 0.0);
                 if (waste is Rect2 wr)
                 {
                     Create3DExtrusionDirectShape(doc, siteCatId, [wr.ToLoop(baseZ - (250.0 * MmToFeet))], 150.0 * MmToFeet, materials.WasteSiteMaterialId,
@@ -1343,17 +1397,19 @@ namespace RevitViewPlacer
                 }
             }
 
-            // === № 9: Служебная автостоянка персонала — у служебного входа (если включена в редакторе) ===
+            // === № 9: Служебная автостоянка персонала — у хоздвора (или по координате из редактора) ===
             int staffSpots = 0;
             Rect2? staff = null;
             double staffAreaM2 = 0.0;
             if (incStaffParking)
             {
                 staffSpots = 4;
-                staff = planner.Place(serviceAnchor, serviceDoor.Side, staffSpots * ParkingSpotWidthMm * MmToFeet, ParkingSpotLengthMm * MmToFeet, 0.0);
+                staff = GetCustomZone("STAFF_PARKING") ?? planner.Place(serviceAnchor, serviceZoneSide, staffSpots * ParkingSpotWidthMm * MmToFeet, ParkingSpotLengthMm * MmToFeet, 0.0);
                 if (staff is Rect2 sr)
                 {
-                    BuildingSide sSide = SideOfRectRelativeToRing(sr, ring);
+                    BuildingSide sSide = customZoneRects.ContainsKey("STAFF_PARKING")
+                        ? ParkingOrientationForRect(sr)
+                        : SideOfRectRelativeToRing(sr, ring);
                     staffSpots = Math.Max(1, (int)Math.Floor(((sSide is BuildingSide.South or BuildingSide.North) ? sr.W : sr.H) / (ParkingSpotWidthMm * MmToFeet) + 1e-6));
                     CreateParkingLotOnRect(doc, siteCatId, sr, sSide, staffSpots, baseZ, materials, "ГП_3D: Служебная автостоянка персонала");
                     staffAreaM2 = sr.AreaM2;
@@ -1364,11 +1420,11 @@ namespace RevitViewPlacer
                 }
             }
 
-            // --- Хозяйственный въезд (если служебный вход на другом фасаде) ---
+            // --- Хозяйственный въезд (если хоздвор на другом фасаде от главного входа) ---
             Rect2? sDrive = null;
-            if (serviceDoor.Side != mainDoor.Side)
+            if (serviceZoneSide != mainDoor.Side)
             {
-                sDrive = planner.PlaceDriveway(serviceDoor.Side, serviceAnchor, 4500.0 * MmToFeet);
+                sDrive = planner.PlaceDriveway(serviceZoneSide, serviceAnchor, 4500.0 * MmToFeet);
                 if (sDrive is Rect2 sd)
                 {
                     Create3DExtrusionDirectShape(doc, siteCatId, [sd.ToLoop(baseZ - (450.0 * MmToFeet))], 200.0 * MmToFeet, materials.AsphaltMaterialId,
@@ -1378,12 +1434,12 @@ namespace RevitViewPlacer
                 }
             }
 
-            // === № 8: Инженерный блок (ТП / хладоцентр) — у технических помещений (если включен в редакторе) ===
+            // === № 8: Инженерный блок (ТП / хладоцентр) — у технических помещений (или по координате из редактора) ===
             Rect2? tp = null;
             double utilityAreaM2 = 0.0;
             if (incTP)
             {
-                tp = planner.Place(techAnchor, techSide, 4.5 * OneMeter, 3.5 * OneMeter, 1.0 * OneMeter);
+                tp = GetCustomZone("UTILITY") ?? planner.Place(techAnchor, techSide, 4.5 * OneMeter, 3.5 * OneMeter, 1.0 * OneMeter);
                 if (tp is Rect2 ur)
                 {
                     AddDirectShape(doc, siteCatId, CreateSubstationBuildingSolid(ur.MinX, ur.MinY, ur.MaxX, ur.MaxY, baseZ - (100.0 * MmToFeet), materials),
