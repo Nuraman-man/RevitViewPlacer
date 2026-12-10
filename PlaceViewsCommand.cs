@@ -44,7 +44,7 @@ namespace RevitViewPlacer
 
         // Величины смещений контуров генерального плана (в миллиметрах)
         private const double BlindAreaOffsetMm = 1500.0;     // Отмостка / пешеходная зона
-        private const double RoadOffsetMm = 6000.0;          // Проезд / автодорога
+        private const double RoadOffsetMm = 7500.0;          // Наружная кромка проезда (1500 мм отмостка + 6000 мм проезд)
         private const double SiteBoundaryOffsetMm = 15000.0; // Граница участка / благоустройства
 
         public Result Execute(ExternalCommandData commandData, ref string message, ElementSet elements)
@@ -950,6 +950,13 @@ namespace RevitViewPlacer
         /// </summary>
         private static FamilySymbol? FindOrLoadCustomTitleBlockSymbol(Document doc)
         {
+            // Всегда актуальная рамка «Лист (Форма3)» на всех листах, кроме обложки
+            FamilySymbol? unified = TitleBlockUnifier.EnsureAndApply(doc);
+            if (unified != null)
+            {
+                return unified;
+            }
+
             FamilySymbol? customSymbol = FindSymbolInFamily(doc, CustomTitleBlockFamilyName, CustomTitleBlockTypeName);
             if (customSymbol != null)
             {

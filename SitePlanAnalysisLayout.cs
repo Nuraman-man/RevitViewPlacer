@@ -1028,6 +1028,7 @@ namespace RevitViewPlacer
             CurveLoop siteBoundaryLoop,
             SiteMaterials materials,
             BuildingDoorRoomAnalysis analysis,
+            BuildingPurposeCategory purposeCategory,
             string buildingPurposeName,
             List<CurveLoop> extraWalkways,
             List<CurveLoop> extraDriveways,
@@ -1069,8 +1070,7 @@ namespace RevitViewPlacer
                 "ГП-ГАЗ");
 
             // 2. 3D-дорожное полотно: кольцевой проезд вокруг здания (если не удален в редакторе)
-            // Используем предварительно проверенные строго вложенные кольца curbInnerLoop / blindAreaLoop / roadLoop / roadOuterCurbLoop,
-            // чтобы избежать ошибки CurveLoop.CreateViaOffset на сложных Г/П-образных контурах здания!
+            // Внешний бордюр строим чуть ниже — с чистыми разрывами на всех примыканиях въездов!
             if (hasRoad)
             {
                 CurveLoop roadOutZ = ShiftLoopZ(roadLoop, baseZ - (450.0 * MmToFeet));
@@ -1085,19 +1085,6 @@ namespace RevitViewPlacer
                     materials.AsphaltMaterialId,
                     "ГП_3D: Кольцевой проезд и автодорога — асфальт (+6000 мм)",
                     "ГП-ДОР");
-
-                CurveLoop outerCurbOut = ShiftLoopZ(roadOuterCurbLoop, baseZ - (400.0 * MmToFeet));
-                CurveLoop outerCurbIn = ShiftLoopZ(roadLoop, baseZ - (400.0 * MmToFeet));
-                outerCurbIn.Flip();
-
-                Create3DExtrusionDirectShape(
-                    doc,
-                    siteCatId,
-                    [outerCurbOut, outerCurbIn],
-                    heightFt: 300.0 * MmToFeet,
-                    materials.CurbConcreteMaterialId,
-                    "ГП_3D: Бордюрный камень БР 100.30.15 (внешний)",
-                    "ГП-БОРД-2");
             }
 
             // 3. 3D-отмостка и тротуар вокруг здания (если не удалена в редакторе)
@@ -1349,17 +1336,92 @@ namespace RevitViewPlacer
                 accountingParkingLoop = CreateRectangleLoop(ring.MinX, ring.MinY - OneMeter, ring.MinX + OneMeter, ring.MinY, baseZ);
             }
 
-            // --- Въезд с улицы: со стороны главного входа, рядом с гостевой стоянкой ---
-            XYZ mainDrvAnchor = guest?.Center(baseZ) ?? mainDoor.FacadePoint;
-            Rect2? mainDrive = planner.PlaceDriveway(mainDoor.Side, mainDrvAnchor, 6000.0 * MmToFeet)
-                               ?? planner.PlaceDriveway(OppositeSide(serviceDoor.Side), mainDrvAnchor, 6000.0 * MmToFeet);
-            if (mainDrive is Rect2 md)
+            // --- Въезд с улицы: если пользователь уже задал асфальтированные въезды в редакторе, НЕ дублируем скрытыми авто-въездами! ---
+            bool hasEditorCustomAsphalt = editorConfig?.AsphaltZones != null &&
+                                          editorConfig.AsphaltZones.Any(z => !z.IsDefaultPerimeterRing && z.Points.Count >= 3);
+
+            double bWForRadiiM = building.W * 0.3048;
+            double bLForRadiiM = building.H * 0.3048;
+            (_, _, double rRoadOutM, _) = SiteRoadGeometryHelper.ComputeConcentricCornerRadiiM(bWForRadiiM, bLForRadiiM);
+            double rRoadOutFt = rRoadOutM / 0.3048;
+            double roadMinXFt = building.MinX - (RoadOffsetMm * MmToFeet);
+            double roadMaxXFt = building.MaxX + (RoadOffsetMm * MmToFeet);
+            double roadMinYFt = building.MinY - (RoadOffsetMm * MmToFeet);
+            double roadMaxYFt = building.MaxY + (RoadOffsetMm * MmToFeet);
+
+            List<(int Side, double StartAlongFt, double EndAlongFt)> curbOpenings = [];
+            List<Rect2> editorDrivewayRects = [];
+            List<List<XYZ>> editorDrivewayPolys = [];
+
+            if (hasEditorCustomAsphalt && editorConfig != null)
             {
-                CurveLoop loop = md.ToLoop(baseZ - (450.0 * MmToFeet));
-                Create3DExtrusionDirectShape(doc, siteCatId, [loop], 200.0 * MmToFeet, materials.AsphaltMaterialId,
-                    "ГП_3D: Въезд на участок с улицы (к гостевой стоянке)", "ГП-ВЪЕЗД");
-                drivewayExtraRoadM2 += md.AreaM2;
-                extraDriveways.Add(md.ToLoop(baseZ));
+                double bHalfWM = bWForRadiiM * 0.5;
+                double bHalfLM = bLForRadiiM * 0.5;
+                double ringMinXM = -bHalfWM - SiteRoadGeometryHelper.RoadOuterOffsetM;
+                double ringMaxXM = bHalfWM + SiteRoadGeometryHelper.RoadOuterOffsetM;
+                double ringMinYM = -bHalfLM - SiteRoadGeometryHelper.RoadOuterOffsetM;
+                double ringMaxYM = bHalfLM + SiteRoadGeometryHelper.RoadOuterOffsetM;
+
+                foreach (SiteZonePolygon az in editorConfig.AsphaltZones)
+                {
+                    if (az.IsDefaultPerimeterRing || az.Points.Count < 3) continue;
+                    List<Point2D> smoothM = SiteRoadGeometryHelper.SmoothOrFlareAsphaltZoneM(
+                        az.Points, ringMinXM, ringMinYM, ringMaxXM, ringMaxYM, rRoadOutM);
+                    if (smoothM.Count < 3) smoothM = az.Points;
+                    List<XYZ> ptsFt = smoothM.Select(p => new XYZ(building.CenterX + (p.X * OneMeter), building.CenterY + (p.Y * OneMeter), baseZ)).ToList();
+
+                    var opening = SiteRoadGeometryHelper.DetectDrivewayCurbOpeningFt(ptsFt, roadMinXFt, roadMinYFt, roadMaxXFt, roadMaxYFt);
+                    if (opening.HasValue)
+                    {
+                        curbOpenings.Add(opening.Value);
+                    }
+                    editorDrivewayRects.Add(new Rect2(
+                        ptsFt.Min(p => p.X), ptsFt.Min(p => p.Y),
+                        ptsFt.Max(p => p.X), ptsFt.Max(p => p.Y)));
+                    editorDrivewayPolys.Add(ptsFt);
+                }
+            }
+
+            Rect2? mainDrive = null;
+            if (!hasEditorCustomAsphalt)
+            {
+                XYZ mainDrvAnchor = guest?.Center(baseZ) ?? mainDoor.FacadePoint;
+                mainDrive = planner.PlaceDriveway(mainDoor.Side, mainDrvAnchor, 6000.0 * MmToFeet)
+                            ?? planner.PlaceDriveway(OppositeSide(serviceDoor.Side), mainDrvAnchor, 6000.0 * MmToFeet);
+                if (mainDrive is Rect2 md)
+                {
+                    BuildingSide mdSide = SideOfRectRelativeToRing(md, ring);
+                    int sideCode = mdSide switch { BuildingSide.South => 0, BuildingSide.North => 1, BuildingSide.West => 2, _ => 3 };
+                    CurveLoop flaredLoop = sideCode is 0 or 1
+                        ? SiteRoadGeometryHelper.BuildFlaredDrivewayLoopFt(
+                            sideCode, md.CenterX, md.W,
+                            sideCode == 0 ? roadMinYFt : roadMaxYFt,
+                            sideCode == 0 ? md.MinY : md.MaxY,
+                            roadMinXFt + rRoadOutFt, roadMaxXFt - rRoadOutFt,
+                            baseZ - (450.0 * MmToFeet))
+                        : SiteRoadGeometryHelper.BuildFlaredDrivewayLoopFt(
+                            sideCode, md.CenterY, md.H,
+                            sideCode == 2 ? roadMinXFt : roadMaxXFt,
+                            sideCode == 2 ? md.MinX : md.MaxX,
+                            roadMinYFt + rRoadOutFt, roadMaxYFt - rRoadOutFt,
+                            baseZ - (450.0 * MmToFeet));
+
+                    CurveLoop finalLoop = (!flaredLoop.IsOpen() && flaredLoop.NumberOfCurves() >= 4)
+                        ? flaredLoop
+                        : md.ToLoop(baseZ - (450.0 * MmToFeet));
+
+                    Create3DExtrusionDirectShape(doc, siteCatId, [finalLoop], 200.0 * MmToFeet, materials.AsphaltMaterialId,
+                        "ГП_3D: Въезд на участок с улицы (к гостевой стоянке)", "ГП-ВЪЕЗД");
+                    drivewayExtraRoadM2 += md.AreaM2;
+                    extraDriveways.Add(ShiftLoopZ(finalLoop, baseZ));
+
+                    var op = SiteRoadGeometryHelper.DetectDrivewayCurbOpeningFt(GetLoopVertices(finalLoop), roadMinXFt, roadMinYFt, roadMaxXFt, roadMaxYFt);
+                    if (op.HasValue) curbOpenings.Add(op.Value);
+                }
+            }
+            else if (editorDrivewayRects.Count > 0)
+            {
+                mainDrive = editorDrivewayRects[0];
             }
 
             // === № 5: Хоздвор и дебаркадер кухни — у служебного входа (или по координате из редактора) ===
@@ -1420,17 +1482,80 @@ namespace RevitViewPlacer
                 }
             }
 
-            // --- Хозяйственный въезд (если хоздвор на другом фасаде от главного входа) ---
+            // --- Хозяйственный въезд (только в авторежиме, когда пользователь не задал свои проезды в редакторе) ---
             Rect2? sDrive = null;
-            if (serviceZoneSide != mainDoor.Side)
+            if (!hasEditorCustomAsphalt && serviceZoneSide != mainDoor.Side)
             {
                 sDrive = planner.PlaceDriveway(serviceZoneSide, serviceAnchor, 4500.0 * MmToFeet);
                 if (sDrive is Rect2 sd)
                 {
-                    Create3DExtrusionDirectShape(doc, siteCatId, [sd.ToLoop(baseZ - (450.0 * MmToFeet))], 200.0 * MmToFeet, materials.AsphaltMaterialId,
+                    BuildingSide sdSide = SideOfRectRelativeToRing(sd, ring);
+                    int sCode = sdSide switch { BuildingSide.South => 0, BuildingSide.North => 1, BuildingSide.West => 2, _ => 3 };
+                    CurveLoop sFlared = sCode is 0 or 1
+                        ? SiteRoadGeometryHelper.BuildFlaredDrivewayLoopFt(
+                            sCode, sd.CenterX, sd.W,
+                            sCode == 0 ? roadMinYFt : roadMaxYFt,
+                            sCode == 0 ? sd.MinY : sd.MaxY,
+                            roadMinXFt + rRoadOutFt, roadMaxXFt - rRoadOutFt,
+                            baseZ - (450.0 * MmToFeet))
+                        : SiteRoadGeometryHelper.BuildFlaredDrivewayLoopFt(
+                            sCode, sd.CenterY, sd.H,
+                            sCode == 2 ? roadMinXFt : roadMaxXFt,
+                            sCode == 2 ? sd.MinX : sd.MaxX,
+                            roadMinYFt + rRoadOutFt, roadMaxYFt - rRoadOutFt,
+                            baseZ - (450.0 * MmToFeet));
+
+                    CurveLoop finalSLoop = (!sFlared.IsOpen() && sFlared.NumberOfCurves() >= 4)
+                        ? sFlared
+                        : sd.ToLoop(baseZ - (450.0 * MmToFeet));
+
+                    Create3DExtrusionDirectShape(doc, siteCatId, [finalSLoop], 200.0 * MmToFeet, materials.AsphaltMaterialId,
                         "ГП_3D: Хозяйственный въезд к служебному входу", "ГП-ВЪЕЗД");
                     drivewayExtraRoadM2 += sd.AreaM2;
-                    extraDriveways.Add(sd.ToLoop(baseZ));
+                    extraDriveways.Add(ShiftLoopZ(finalSLoop, baseZ));
+
+                    var sOp = SiteRoadGeometryHelper.DetectDrivewayCurbOpeningFt(GetLoopVertices(finalSLoop), roadMinXFt, roadMinYFt, roadMaxXFt, roadMaxYFt);
+                    if (sOp.HasValue) curbOpenings.Add(sOp.Value);
+                }
+            }
+
+            // --- Внешний бордюр кольцевого проезда с чистыми разрывами на всех примыканиях въездов ---
+            if (hasRoad)
+            {
+                List<CurveLoop> curbStrips = SiteRoadGeometryHelper.BuildOuterCurbStripLoopsFt(
+                    roadMinXFt, roadMinYFt, roadMaxXFt, roadMaxYFt,
+                    rRoadOutFt, CurbWidthMm * MmToFeet,
+                    baseZ - (400.0 * MmToFeet),
+                    curbOpenings);
+
+                if (curbStrips.Count > 0)
+                {
+                    foreach (CurveLoop strip in curbStrips)
+                    {
+                        Create3DExtrusionDirectShape(
+                            doc,
+                            siteCatId,
+                            [strip],
+                            heightFt: 300.0 * MmToFeet,
+                            materials.CurbConcreteMaterialId,
+                            "ГП_3D: Бордюрный камень БР 100.30.15 (внешний)",
+                            "ГП-БОРД-2");
+                    }
+                }
+                else
+                {
+                    CurveLoop outerCurbOut = ShiftLoopZ(roadOuterCurbLoop, baseZ - (400.0 * MmToFeet));
+                    CurveLoop outerCurbIn = ShiftLoopZ(roadLoop, baseZ - (400.0 * MmToFeet));
+                    outerCurbIn.Flip();
+
+                    Create3DExtrusionDirectShape(
+                        doc,
+                        siteCatId,
+                        [outerCurbOut, outerCurbIn],
+                        heightFt: 300.0 * MmToFeet,
+                        materials.CurbConcreteMaterialId,
+                        "ГП_3D: Бордюрный камень БР 100.30.15 (внешний)",
+                        "ГП-БОРД-2");
                 }
             }
 
@@ -1451,7 +1576,7 @@ namespace RevitViewPlacer
             // --- Детализация проездов: белые стрелки направления движения по ГОСТ 21.508 ---
             if (hasRoad)
             {
-                DrawRingRoadTrafficArrows(doc, siteCatId, building, ring, mainDrive, baseZ, materials);
+                DrawRingRoadTrafficArrows(doc, siteCatId, building, ring, mainDrive, baseZ, materials, editorDrivewayPolys);
             }
 
             // --- Наружное освещение территории (входной сквер + углы кольцевого проезда + въезд) ---
@@ -1491,6 +1616,10 @@ namespace RevitViewPlacer
                 List<Rect2> gateRects = [];
                 if (mainDrive is Rect2 gMd) gateRects.Add(gMd.Expand(350.0 * MmToFeet));
                 if (sDrive is Rect2 gSd) gateRects.Add(gSd.Expand(350.0 * MmToFeet));
+                foreach (Rect2 edRect in editorDrivewayRects)
+                {
+                    gateRects.Add(edRect.Expand(450.0 * MmToFeet));
+                }
                 CreatePolygonalSiteFence(doc, siteCatId, sitePoly, baseZ - (100.0 * MmToFeet), gateRects, materials);
             }
 
@@ -1694,21 +1823,32 @@ namespace RevitViewPlacer
                 : $"{t2Num++}. Озеленение";
             t2.Add([greenLabel, "1.5", seats.ToString(), $"{seats * 1.5:F1}", $"{greenM2:F1}"]);
 
-            bool byHall = hallAreaM2 > 1.0;
+            bool isRestaurant = purposeCategory == BuildingPurposeCategory.Restaurant;
+            bool byHall = isRestaurant && hallAreaM2 > 1.0;
+            string calc1Header = isRestaurant ? "Расчет вместимости ресторана" : $"Расчет вместимости ({buildingPurposeName})";
+            string calc1Formula = isRestaurant
+                ? (byHall ? "S зала / 1.8 = N (посадочных мест)" : "S / 4.5 = N (посадочных мест)")
+                : "S / 6.0 = N (расчетная вместимость, чел.)";
+            string calc1Desc = isRestaurant
+                ? (byHall
+                    ? "где: S зала — площадь обеденных залов по помещениям модели, 1.8 м²/место"
+                    : "где: S — площадь застройки, 4.5 м²/место (залы в модели не найдены)")
+                : "где: S — площадь застройки проектируемого здания";
+            int nonRestCap = Math.Max(20, (int)Math.Round(buildingAreaM2 / 6.0));
+            string calc1Result = isRestaurant
+                ? (byHall ? $"{hallAreaM2:F1} / 1.8 = {seats} посадочных мест" : $"{buildingAreaM2:F1} / 4.5 = {seats} посадочных мест")
+                : $"{buildingAreaM2:F1} / 6.0 = {nonRestCap} чел.";
+
             return new SitePlanExplicationData(
                 BuildingPurposeName: buildingPurposeName,
-                PurposeCategory: BuildingPurposeCategory.Restaurant,
+                PurposeCategory: purposeCategory,
                 Table1Rows: t1,
                 Table2Rows: t2,
-                Calc1Header: "Расчет вместимости ресторана",
-                Calc1Formula: byHall ? "S зала / 1.8 = N (посадочных мест)" : "S / 4.5 = N (посадочных мест)",
-                Calc1Desc: byHall
-                    ? "где: S зала — площадь обеденных залов по помещениям модели, 1.8 м²/место"
-                    : "где: S — площадь застройки, 4.5 м²/место (залы в модели не найдены)",
-                Calc1Result: byHall
-                    ? $"{hallAreaM2:F1} / 1.8 = {seats} посадочных мест"
-                    : $"{buildingAreaM2:F1} / 4.5 = {seats} посадочных мест",
-                Calc2Header: "Расчет ТБО предприятия питания",
+                Calc1Header: calc1Header,
+                Calc1Formula: calc1Formula,
+                Calc1Desc: calc1Desc,
+                Calc1Result: calc1Result,
+                Calc2Header: isRestaurant ? "Расчет ТБО предприятия питания" : "Расчет ТБО объекта",
                 Calc2Formula: "M = (N × 1.45 кг × 1.2) / 365",
                 Calc2Result: $"Суточное накопление: {dailyWasteM3:F2} м³/сут ({wasteBins} конт. по 0.75 м³)",
                 BuildingAreaM2: buildingAreaM2,
@@ -1745,7 +1885,8 @@ namespace RevitViewPlacer
             Rect2 ring,
             Rect2? mainDrive,
             double baseZ,
-            SiteMaterials materials)
+            SiteMaterials materials,
+            IReadOnlyList<List<XYZ>>? editorDriveways = null)
         {
             try
             {
@@ -1753,7 +1894,7 @@ namespace RevitViewPlacer
                 double z = baseZ - (98.0 * MmToFeet);
                 double h = 14.0 * MmToFeet;
 
-                double southMidY = (building.MinY + (BlindAreaOffsetMm * MmToFeet) + ring.MinY) * 0.5;
+                double southMidY = (building.MinY - (BlindAreaOffsetMm * MmToFeet) + ring.MinY) * 0.5;
                 double northMidY = (building.MaxY + (BlindAreaOffsetMm * MmToFeet) + ring.MaxY) * 0.5;
                 double westMidX = (building.MinX - (BlindAreaOffsetMm * MmToFeet) + ring.MinX) * 0.5;
                 double eastMidX = (building.MaxX + (BlindAreaOffsetMm * MmToFeet) + ring.MaxX) * 0.5;
@@ -1763,7 +1904,33 @@ namespace RevitViewPlacer
                 AddRoadArrowSolid(arrows, new XYZ(building.CenterX, northMidY, z), Math.PI, z, h, materials.WhiteStripeMaterialId);
                 AddRoadArrowSolid(arrows, new XYZ(westMidX, building.CenterY, z), -Math.PI * 0.5, z, h, materials.WhiteStripeMaterialId);
 
-                if (mainDrive is Rect2 md && md.W > 3.5 * OneMeter && md.H > 3.5 * OneMeter)
+                // Въезды из редактора: пара стрелок «туда/обратно» по осям полос на прямом участке проезда (не на дуге раструба).
+                // Правостороннее движение: полоса въезда — справа по ходу к кольцу.
+                bool editorArrowsPlaced = false;
+                if (editorDriveways != null)
+                {
+                    foreach (List<XYZ> poly in editorDriveways)
+                    {
+                        var leg = SiteRoadGeometryHelper.FindStraightDrivewayLegFt(poly);
+                        if (leg is not { } l) continue;
+
+                        double along = (l.StartFt + l.EndFt) * 0.5;
+                        double laneOffset = l.WidthFt * 0.25;
+                        XYZ axisPt = l.Horizontal ? new XYZ(along, l.AxisFt, z) : new XYZ(l.AxisFt, along, z);
+                        double ux = 0.0, uy = 0.0;
+                        if (l.Horizontal) ux = building.CenterX > along ? 1.0 : -1.0;
+                        else uy = building.CenterY > along ? 1.0 : -1.0;
+                        double rx = uy, ry = -ux;
+
+                        AddRoadArrowSolid(arrows, new XYZ(axisPt.X + (rx * laneOffset), axisPt.Y + (ry * laneOffset), z),
+                            Math.Atan2(uy, ux), z, h, materials.WhiteStripeMaterialId);
+                        AddRoadArrowSolid(arrows, new XYZ(axisPt.X - (rx * laneOffset), axisPt.Y - (ry * laneOffset), z),
+                            Math.Atan2(-uy, -ux), z, h, materials.WhiteStripeMaterialId);
+                        editorArrowsPlaced = true;
+                    }
+                }
+
+                if (!editorArrowsPlaced && mainDrive is Rect2 md && md.W > 3.5 * OneMeter && md.H > 3.5 * OneMeter)
                 {
                     bool vertical = md.H >= md.W;
                     if (vertical)

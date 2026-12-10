@@ -1047,17 +1047,25 @@ namespace RevitViewPlacer
             // 3. Асфальтированный проезд вокруг здания (ширина 6 м, отступ 1.5 .. 7.5 м, чистая площадь кольца)
             AddOffsetBandZone("Кольцевой проезд (асфальт 6 м)", 1.5, 7.5, isPaving: false, isDefaultRing: true);
 
-            // 4. Въезд с улицы к кольцевому проезду
+            // 4. Главный въезд с улицы — на прямолинейном южном участке кольцевого проезда (с плавным раструбом R=4м)
+            (_, _, double rRoadOutM, _) = SiteRoadGeometryHelper.ComputeConcentricCornerRadiiM(_buildingWidthM, _buildingLengthM);
+            double straightMinX = -halfW - SiteRoadGeometryHelper.RoadOuterOffsetM + rRoadOutM;
+            double straightMaxX = halfW + SiteRoadGeometryHelper.RoadOuterOffsetM - rRoadOutM;
+            double drvHalfW = 3.0;
+            double drvCx = (straightMaxX - straightMinX) >= (drvHalfW * 2.0 + 1.0)
+                ? Math.Clamp(-halfW * 0.45, straightMinX + drvHalfW + 0.5, straightMaxX - drvHalfW - 0.5)
+                : 0.0;
+
             _asphaltZones.Add(new SiteZonePolygon
             {
                 Name = "Главный въезд с улицы (асфальт 6 м)",
                 CategoryKey = "ASPHALT",
                 Points =
                 [
-                    new Point2D(-halfW - 7.5, minY),
-                    new Point2D(-halfW - 7.5, -halfL - 7.5),
-                    new Point2D(-halfW - 1.5, -halfL - 7.5),
-                    new Point2D(-halfW - 1.5, minY)
+                    new Point2D(drvCx - drvHalfW, minY),
+                    new Point2D(drvCx - drvHalfW, -halfL - SiteRoadGeometryHelper.RoadOuterOffsetM),
+                    new Point2D(drvCx + drvHalfW, -halfL - SiteRoadGeometryHelper.RoadOuterOffsetM),
+                    new Point2D(drvCx + drvHalfW, minY)
                 ]
             });
 
@@ -1111,13 +1119,22 @@ namespace RevitViewPlacer
                 H = kidH
             };
 
-            double gpW = Math.Max(15.0, Math.Min(25.0, _buildingWidthM * 0.75));
+            // Гостевая стоянка — непосредственно примыкает к южной кромке кольцевого проезда / въезду (без газонного разрыва!)
+            double gpW = Math.Max(15.0, Math.Min(22.5, _buildingWidthM * 0.72));
             double gpH = 5.2;
-            double gpY0 = southYTop - 8.5 - gpH;
+            double gpX0 = Math.Max(4.5, -gpW * 0.15);
+            double gpY0 = southYTop - gpH - 8.2;
+            if (Math.Abs(gpY0 - (southYTop - gpH)) > 1.0)
+            {
+                // Ставим гостевую стоянку вдоль восточной стороны главного въезда (прямой заезд автомобилей!)
+                double drvRightX = _asphaltZones.FirstOrDefault(z => !z.IsDefaultPerimeterRing)?.Points.Max(p => p.X) ?? 0.0;
+                gpX0 = drvRightX + 0.5;
+                gpY0 = southYTop - 8.5 - gpH;
+            }
             _functionalZones["GUEST_PARKING"] = new FunctionalZonePlacement
             {
                 Key = "GUEST_PARKING",
-                X0 = -gpW / 2.0,
+                X0 = gpX0,
                 Y0 = gpY0,
                 W = gpW,
                 H = gpH
@@ -1231,17 +1248,34 @@ namespace RevitViewPlacer
             double halfW = _buildingWidthM / 2.0;
             double halfL = _buildingLengthM / 2.0;
 
-            List<Point2D> pts =
-            [
-                new Point2D(-halfW - outerDistM, -halfL - outerDistM),
-                new Point2D(-halfW - outerDistM, halfL + outerDistM),
-                new Point2D(halfW + outerDistM, halfL + outerDistM),
-                new Point2D(halfW + outerDistM, -halfL - outerDistM)
-            ];
+            (_, double rBlindM, double rRoadOutM, _) =
+                SiteRoadGeometryHelper.ComputeConcentricCornerRadiiM(_buildingWidthM, _buildingLengthM);
+            double cornerRadiusM = isPaving ? rBlindM : rRoadOutM;
 
-            double innerArea = innerDistM <= 0.01
-                ? _buildingAreaM2
-                : (_buildingWidthM + (2.0 * innerDistM)) * (_buildingLengthM + (2.0 * innerDistM));
+            List<Point2D> pts = SiteRoadGeometryHelper.BuildRoundedRectPointsM(
+                -halfW - outerDistM,
+                -halfL - outerDistM,
+                halfW + outerDistM,
+                halfL + outerDistM,
+                cornerRadiusM,
+                arcSegmentsPerCorner: 10);
+
+            double innerArea;
+            if (innerDistM <= 0.01)
+            {
+                innerArea = _buildingAreaM2;
+            }
+            else
+            {
+                List<Point2D> innerPts = SiteRoadGeometryHelper.BuildRoundedRectPointsM(
+                    -halfW - innerDistM,
+                    -halfL - innerDistM,
+                    halfW + innerDistM,
+                    halfL + innerDistM,
+                    rBlindM,
+                    arcSegmentsPerCorner: 10);
+                innerArea = CalculatePolygonArea(innerPts);
+            }
 
             SiteZonePolygon zone = new SiteZonePolygon
             {
@@ -1351,17 +1385,31 @@ namespace RevitViewPlacer
                 _canvas.Children.Add(greenPoly);
             }
 
-            // 3. Слой Асфальтированные зоны (проезды, стоянки, дороги)
+            // 3. Слой Асфальтированные зоны (проезды, стоянки, дороги — плавные скругления и раструбы 1:1 с Revit!)
+            double rHalfW = _buildingWidthM * 0.5;
+            double rHalfL = _buildingLengthM * 0.5;
+            (_, _, double rRoadCornerM, _) = SiteRoadGeometryHelper.ComputeConcentricCornerRadiiM(_buildingWidthM, _buildingLengthM);
+            double ringMinXM = -rHalfW - SiteRoadGeometryHelper.RoadOuterOffsetM;
+            double ringMaxXM = rHalfW + SiteRoadGeometryHelper.RoadOuterOffsetM;
+            double ringMinYM = -rHalfL - SiteRoadGeometryHelper.RoadOuterOffsetM;
+            double ringMaxYM = rHalfL + SiteRoadGeometryHelper.RoadOuterOffsetM;
+
             foreach (SiteZonePolygon zone in _asphaltZones)
             {
                 if (zone.Points.Count < 3) continue;
+                List<Point2D> renderPts = zone.IsDefaultPerimeterRing
+                    ? zone.Points
+                    : SiteRoadGeometryHelper.SmoothOrFlareAsphaltZoneM(zone.Points, ringMinXM, ringMinYM, ringMaxXM, ringMaxYM, rRoadCornerM);
+                if (renderPts.Count < 3) renderPts = zone.Points;
+
                 WpfPolygon poly = new WpfPolygon
                 {
                     Fill = asphaltBrush,
                     Stroke = curbBrush,
-                    StrokeThickness = 2.0
+                    StrokeThickness = 2.0,
+                    StrokeLineJoin = PenLineJoin.Round
                 };
-                foreach (Point2D p in zone.Points)
+                foreach (Point2D p in renderPts)
                 {
                     poly.Points.Add(WorldToScreen(p, cx, cy));
                 }
@@ -1398,13 +1446,19 @@ namespace RevitViewPlacer
             foreach (SiteZonePolygon zone in _pavingZones)
             {
                 if (zone.Points.Count < 3) continue;
+                List<Point2D> renderPts = zone.IsDefaultPerimeterRing
+                    ? zone.Points
+                    : SiteRoadGeometryHelper.BuildFilletedPolygonPointsM(zone.Points, 1.2, 5);
+                if (renderPts.Count < 3) renderPts = zone.Points;
+
                 WpfPolygon poly = new WpfPolygon
                 {
                     Fill = pavingBrush,
                     Stroke = curbBrush,
-                    StrokeThickness = 1.6
+                    StrokeThickness = 1.6,
+                    StrokeLineJoin = PenLineJoin.Round
                 };
-                foreach (Point2D p in zone.Points)
+                foreach (Point2D p in renderPts)
                 {
                     poly.Points.Add(WorldToScreen(p, cx, cy));
                 }
@@ -2293,7 +2347,7 @@ namespace RevitViewPlacer
                 FormattedNormControllerName = chkName,
                 FormattedApproverName = gipName,
                 ProjectName = string.IsNullOrWhiteSpace(_tbProjectName.Text) ? "Общественное здание" : _tbProjectName.Text.Trim(),
-                ProjectCode = string.IsNullOrWhiteSpace(_tbProjectCode.Text) ? "2026-АР" : _tbProjectCode.Text.Trim(),
+                ProjectCode = string.IsNullOrWhiteSpace(_tbProjectCode.Text) ? "2026-ЭП" : _tbProjectCode.Text.Trim(),
                 OrganizationName = string.IsNullOrWhiteSpace(_tbOrgName.Text) ? "ТОО «Казгорпроект»" : _tbOrgName.Text.Trim(),
                 ProjectAddress = string.IsNullOrWhiteSpace(_tbAddress.Text) ? "г. Алматы, ул. Сатпаева, 22" : _tbAddress.Text.Trim(),
                 StudentGroup = _tbGroup.Text?.Trim() ?? string.Empty,

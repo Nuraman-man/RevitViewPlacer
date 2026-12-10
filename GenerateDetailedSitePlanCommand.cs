@@ -28,9 +28,9 @@ namespace RevitViewPlacer
             1, 2, 5, 10, 20, 25, 50, 100, 200, 500, 1000, 2000, 5000
         ];
 
-        // Параметры зон 3D-генерального плана (в миллиметрах)
+        // Параметры зон 3D-генерального плана (в миллиметрах) — синхронизированы с SiteRoadGeometryHelper (1:1 с редактором)
         private const double BlindAreaOffsetMm = 1500.0;     // Отмостка и тротуар вокруг здания: +1500 мм
-        private const double RoadOffsetMm = 6000.0;          // Проезд и дорога: +6000 мм
+        private const double RoadOffsetMm = 7500.0;          // Наружная кромка проезда: 1500 мм отмостка + 6000 мм дорога = 7500 мм
         private const double SiteBoundaryOffsetMm = 15000.0; // Граница участка / озеленения: +15000 мм
         private const double CurbWidthMm = 180.0;            // Ширина 3D-бордюрного камня
 
@@ -395,8 +395,17 @@ namespace RevitViewPlacer
                 out SitePlanExplicationData explicationData);
 
             // 5.1. Добавляем пользовательские асфальтированные и тротуарные зоны, отрисованные вручную в редакторе
+            // (с автоматическим плавным скруглением углов и раструбами примыкания к кольцевому проезду 1:1 с превью!)
             XYZ bCenterPts = (buildingBox.Min + buildingBox.Max) / 2.0;
             ElementId siteCatId = new ElementId(BuiltInCategory.OST_Site);
+
+            double bHalfWM = buildingWidthM * 0.5;
+            double bHalfLM = buildingLengthM * 0.5;
+            (_, _, double rRoadOuterM, _) = SiteRoadGeometryHelper.ComputeConcentricCornerRadiiM(buildingWidthM, buildingLengthM);
+            double ringMinXM = -bHalfWM - SiteRoadGeometryHelper.RoadOuterOffsetM;
+            double ringMaxXM = bHalfWM + SiteRoadGeometryHelper.RoadOuterOffsetM;
+            double ringMinYM = -bHalfLM - SiteRoadGeometryHelper.RoadOuterOffsetM;
+            double ringMaxYM = bHalfLM + SiteRoadGeometryHelper.RoadOuterOffsetM;
 
             if (editorConfig?.AsphaltZones != null && editorConfig.AsphaltZones.Count > 0)
             {
@@ -405,7 +414,11 @@ namespace RevitViewPlacer
                 {
                     if (!z.IsDefaultPerimeterRing && z.Points.Count >= 3)
                     {
-                        List<XYZ> zPts = z.Points.Select(p => new XYZ(bCenterPts.X + (p.X / 0.3048), bCenterPts.Y + (p.Y / 0.3048), baseZ)).ToList();
+                        List<Point2D> smoothM = SiteRoadGeometryHelper.SmoothOrFlareAsphaltZoneM(
+                            z.Points, ringMinXM, ringMinYM, ringMaxXM, ringMaxYM, rRoadOuterM);
+                        if (smoothM.Count < 3) smoothM = z.Points;
+
+                        List<XYZ> zPts = smoothM.Select(p => new XYZ(bCenterPts.X + (p.X / 0.3048), bCenterPts.Y + (p.Y / 0.3048), baseZ)).ToList();
                         CurveLoop cLoop = BuildLoopFromPoints(zPts, baseZ);
                         extraDriveways.Add(cLoop);
                         Create3DExtrusionDirectShape(
@@ -428,7 +441,7 @@ namespace RevitViewPlacer
                     if (!z.IsDefaultPerimeterRing && z.Points.Count >= 3)
                     {
                         List<XYZ> zPts = z.Points.Select(p => new XYZ(bCenterPts.X + (p.X / 0.3048), bCenterPts.Y + (p.Y / 0.3048), baseZ)).ToList();
-                        CurveLoop cLoop = BuildLoopFromPoints(zPts, baseZ);
+                        CurveLoop cLoop = SiteRoadGeometryHelper.BuildFilletedLoopFt(zPts, 1200.0 * MmToFeet, baseZ);
                         extraWalkways.Add(cLoop);
                         Create3DExtrusionDirectShape(
                             doc,
@@ -735,7 +748,9 @@ namespace RevitViewPlacer
             drivewayExtraRoadM2 = 0.0;
             walkwayExtraTileM2 = 0.0;
 
-            if (purposeCategory == BuildingPurposeCategory.Restaurant)
+            // Если пользователь настроил генплан в редакторе (editorConfig != null) — ВСЕГДА строим 1:1 по его расстановке
+            // (для любого назначения здания: ресторан, хостел, гостиница, офис и т.д.), а не случайным процедурным стилем!
+            if (editorConfig != null || purposeCategory == BuildingPurposeCategory.Restaurant)
             {
                 explicationData = BuildRestaurantSiteByAnalysis(
                     doc,
@@ -751,6 +766,7 @@ namespace RevitViewPlacer
                     siteBoundaryLoop,
                     materials,
                     analysis,
+                    purposeCategory,
                     buildingPurposeName,
                     extraWalkways,
                     extraDriveways,
@@ -3015,9 +3031,9 @@ namespace RevitViewPlacer
         }
 
         /// <summary>
-        /// Строит 4 строго вложенных непересекающихся кольца вокруг здания (отмостка, бордюр, проезд, внешний бордюр)
-        /// от ЕДИНОЙ базовой оболочки с синхронной геометрической проверкой каждой пары колец,
-        /// чтобы исключить ошибку Revit «An internal error has occurred» при Floor.Create и Extrusion!
+        /// Строит 4 строго вложенных плавно скруглённых концентрических кольца вокруг здания
+        /// (отмостка, внутренний бордюр, кольцевой проезд шириной 6 м с R_вн = 3 м / R_нар = 9 м, внешний бордюр)
+        /// по единой геометрии SiteRoadGeometryHelper (1:1 с окном редактора), чтобы дороги были плавными и проезжаемыми.
         /// </summary>
         private static (CurveLoop CurbInner, CurveLoop BlindArea, CurveLoop Road, CurveLoop RoadOuter) BuildSafeNestedSiteRings(
             CurveLoop buildingLoop,
@@ -3028,29 +3044,38 @@ namespace RevitViewPlacer
             BoundingBoxXYZ fallbackBox,
             double planeZ)
         {
-            List<CurveLoop> baseCandidates = [];
-            baseCandidates.Add(buildingLoop);
+            double bWidthM = (fallbackBox.Max.X - fallbackBox.Min.X) * 0.3048;
+            double bLengthM = (fallbackBox.Max.Y - fallbackBox.Min.Y) * 0.3048;
+            (double rCurbInM, double rBlindM, double rRoadOutM, double rCurbOutM) =
+                SiteRoadGeometryHelper.ComputeConcentricCornerRadiiM(bWidthM, bLengthM);
 
-            CurveLoop? hull = BuildConvexHullLoop(buildingLoop, planeZ);
-            if (hull != null) baseCandidates.Add(hull);
-
-            baseCandidates.Add(CreateRectangleLoop(
-                fallbackBox.Min.X, fallbackBox.Min.Y,
-                fallbackBox.Max.X, fallbackBox.Max.Y, planeZ));
-
-            foreach (CurveLoop baseLoop in baseCandidates)
+            // Пробуем сначала полные концентрические скругления (R_вн=3м, R_нар=9м), при тесном Г-углу слегка уменьшаем R_вн
+            double[] radiusScales = [1.0, 0.85, 0.70, 0.50];
+            foreach (double scale in radiusScales)
             {
                 try
                 {
-                    CurveLoop c1 = CurveLoop.CreateViaOffset(baseLoop, curbInnerOffFt, XYZ.BasisZ);
-                    CurveLoop c2 = CurveLoop.CreateViaOffset(baseLoop, blindOffFt, XYZ.BasisZ);
-                    CurveLoop c3 = CurveLoop.CreateViaOffset(baseLoop, roadOffFt, XYZ.BasisZ);
-                    CurveLoop c4 = CurveLoop.CreateViaOffset(baseLoop, roadOuterOffFt, XYZ.BasisZ);
+                    double rBlindFt = (rBlindM * scale) / 0.3048;
+                    double rCurbInFt = Math.Max(0.4 / 0.3048, rBlindFt - (blindOffFt - curbInnerOffFt));
+                    double rRoadOutFt = rBlindFt + (roadOffFt - blindOffFt);
+                    double rCurbOutFt = rRoadOutFt + (roadOuterOffFt - roadOffFt);
 
-                    if (!c1.IsCounterclockwise(XYZ.BasisZ)) c1.Flip();
-                    if (!c2.IsCounterclockwise(XYZ.BasisZ)) c2.Flip();
-                    if (!c3.IsCounterclockwise(XYZ.BasisZ)) c3.Flip();
-                    if (!c4.IsCounterclockwise(XYZ.BasisZ)) c4.Flip();
+                    CurveLoop c1 = SiteRoadGeometryHelper.BuildRoundedRectLoopFt(
+                        fallbackBox.Min.X - curbInnerOffFt, fallbackBox.Min.Y - curbInnerOffFt,
+                        fallbackBox.Max.X + curbInnerOffFt, fallbackBox.Max.Y + curbInnerOffFt,
+                        rCurbInFt, planeZ);
+                    CurveLoop c2 = SiteRoadGeometryHelper.BuildRoundedRectLoopFt(
+                        fallbackBox.Min.X - blindOffFt, fallbackBox.Min.Y - blindOffFt,
+                        fallbackBox.Max.X + blindOffFt, fallbackBox.Max.Y + blindOffFt,
+                        rBlindFt, planeZ);
+                    CurveLoop c3 = SiteRoadGeometryHelper.BuildRoundedRectLoopFt(
+                        fallbackBox.Min.X - roadOffFt, fallbackBox.Min.Y - roadOffFt,
+                        fallbackBox.Max.X + roadOffFt, fallbackBox.Max.Y + roadOffFt,
+                        rRoadOutFt, planeZ);
+                    CurveLoop c4 = SiteRoadGeometryHelper.BuildRoundedRectLoopFt(
+                        fallbackBox.Min.X - roadOuterOffFt, fallbackBox.Min.Y - roadOuterOffFt,
+                        fallbackBox.Max.X + roadOuterOffFt, fallbackBox.Max.Y + roadOuterOffFt,
+                        rCurbOutFt, planeZ);
 
                     if (ValidateSingleLoopGeometry(c1) &&
                         ValidateSingleLoopGeometry(c2) &&
@@ -3068,12 +3093,25 @@ namespace RevitViewPlacer
                 catch { }
             }
 
-            // Гарантированный резерв по прямоугольному габариту (на случай сверхсложных кривых)
-            CurveLoop r1 = CreateRectangleLoop(fallbackBox.Min.X - curbInnerOffFt, fallbackBox.Min.Y - curbInnerOffFt, fallbackBox.Max.X + curbInnerOffFt, fallbackBox.Max.Y + curbInnerOffFt, planeZ);
-            CurveLoop r2 = CreateRectangleLoop(fallbackBox.Min.X - blindOffFt, fallbackBox.Min.Y - blindOffFt, fallbackBox.Max.X + blindOffFt, fallbackBox.Max.Y + blindOffFt, planeZ);
-            CurveLoop r3 = CreateRectangleLoop(fallbackBox.Min.X - roadOffFt, fallbackBox.Min.Y - roadOffFt, fallbackBox.Max.X + roadOffFt, fallbackBox.Max.Y + roadOffFt, planeZ);
-            CurveLoop r4 = CreateRectangleLoop(fallbackBox.Min.X - roadOuterOffFt, fallbackBox.Min.Y - roadOuterOffFt, fallbackBox.Max.X + roadOuterOffFt, fallbackBox.Max.Y + roadOuterOffFt, planeZ);
-            return (r1, r2, r3, r4);
+            // Резерв: скруглённый внешний проезд вокруг прямоугольной отмостки
+            try
+            {
+                CurveLoop r1 = CreateRectangleLoop(fallbackBox.Min.X - curbInnerOffFt, fallbackBox.Min.Y - curbInnerOffFt, fallbackBox.Max.X + curbInnerOffFt, fallbackBox.Max.Y + curbInnerOffFt, planeZ);
+                CurveLoop r2 = CreateRectangleLoop(fallbackBox.Min.X - blindOffFt, fallbackBox.Min.Y - blindOffFt, fallbackBox.Max.X + blindOffFt, fallbackBox.Max.Y + blindOffFt, planeZ);
+                CurveLoop r3 = SiteRoadGeometryHelper.BuildRoundedRectLoopFt(fallbackBox.Min.X - roadOffFt, fallbackBox.Min.Y - roadOffFt, fallbackBox.Max.X + roadOffFt, fallbackBox.Max.Y + roadOffFt, rRoadOutM / 0.3048, planeZ);
+                CurveLoop r4 = SiteRoadGeometryHelper.BuildRoundedRectLoopFt(fallbackBox.Min.X - roadOuterOffFt, fallbackBox.Min.Y - roadOuterOffFt, fallbackBox.Max.X + roadOuterOffFt, fallbackBox.Max.Y + roadOuterOffFt, rCurbOutM / 0.3048, planeZ);
+                if (ValidateRingPairGeometry(r3, r2) && ValidateRingPairGeometry(r4, r3))
+                {
+                    return (r1, r2, r3, r4);
+                }
+            }
+            catch { }
+
+            CurveLoop f1 = CreateRectangleLoop(fallbackBox.Min.X - curbInnerOffFt, fallbackBox.Min.Y - curbInnerOffFt, fallbackBox.Max.X + curbInnerOffFt, fallbackBox.Max.Y + curbInnerOffFt, planeZ);
+            CurveLoop f2 = CreateRectangleLoop(fallbackBox.Min.X - blindOffFt, fallbackBox.Min.Y - blindOffFt, fallbackBox.Max.X + blindOffFt, fallbackBox.Max.Y + blindOffFt, planeZ);
+            CurveLoop f3 = CreateRectangleLoop(fallbackBox.Min.X - roadOffFt, fallbackBox.Min.Y - roadOffFt, fallbackBox.Max.X + roadOffFt, fallbackBox.Max.Y + roadOffFt, planeZ);
+            CurveLoop f4 = CreateRectangleLoop(fallbackBox.Min.X - roadOuterOffFt, fallbackBox.Min.Y - roadOuterOffFt, fallbackBox.Max.X + roadOuterOffFt, fallbackBox.Max.Y + roadOuterOffFt, planeZ);
+            return (f1, f2, f3, f4);
         }
 
         private static BoundingBoxXYZ UpdateBoundingBoxFromLoop(CurveLoop loop, BoundingBoxXYZ originalBox)
@@ -5057,33 +5095,7 @@ namespace RevitViewPlacer
 
             currentTopY -= (t1HeightMm + 8.0) * MmToFeet;
 
-            // =========================================================================
-            // 2. ТАБЛИЦА 2: "Расчет размеров площадок" (по нормам СП)
-            // =========================================================================
-            DrawSheetText(doc, sheet,
-                new XYZ(colLeftX + ((colWidthMm / 2.0) * MmToFeet), currentTopY, 0.0),
-                "Расчет размеров площадок",
-                fontHeaderTypeId, HorizontalTextAlignment.Center);
-
-            currentTopY -= 5.0 * MmToFeet;
-
-            double[] t2Cols = [48.0, 22.0, 22.0, 23.0, 25.0];
-            string[] t2Header =
-            [
-                "Наименование",
-                "Удельный\nразмер,\nм²/ед.",
-                "Расчетная\nединица,\nчел./мест",
-                "Требуемая\nплощадь,\nм²",
-                "Проектируемая\nплощадь,\nм²"
-            ];
-
-            double t2HeightMm = DrawSheetTable(
-                doc, sheet, colLeftX, currentTopY,
-                t2Cols, t2Header, data.Table2Rows,
-                minHeaderHeightMm: 11.5, minRowHeightMm: 5.6,
-                fontHeaderTypeId, fontCellTypeId, fontBoldCellTypeId);
-
-            currentTopY -= (t2HeightMm + 8.0) * MmToFeet;
+            // Таблица "Расчет размеров площадок" на лист больше не выводится.
 
             // =========================================================================
             // 3. БЛОК: Расчет вместимости / населения
@@ -5668,6 +5680,13 @@ namespace RevitViewPlacer
 
         private static FamilySymbol? FindOrLoadTitleBlockSymbol(Document doc)
         {
+            // Всегда актуальная рамка «Лист (Форма3)» на всех листах, кроме обложки
+            FamilySymbol? unified = TitleBlockUnifier.EnsureAndApply(doc);
+            if (unified != null)
+            {
+                return unified;
+            }
+
             FamilySymbol? symbol = FindCustomTitleBlockInDoc(doc);
             if (symbol != null)
             {
