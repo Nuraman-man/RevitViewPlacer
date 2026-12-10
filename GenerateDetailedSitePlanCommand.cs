@@ -2264,7 +2264,7 @@ namespace RevitViewPlacer
             Color woodJointColor = new Color(125, 75, 35);
 
             Color grassColor = config?.GreenColor ?? new Color(88, 168, 72);
-            Color asphaltColor = config?.AsphaltColor ?? new Color(55, 58, 64);
+            Color asphaltColor = config?.AsphaltColor ?? new Color(222, 224, 227);
             Color pavingColor = config?.PavingColor ?? new Color(228, 222, 210);
             Color curbColor = config?.CurbColor ?? new Color(192, 196, 202);
 
@@ -2386,7 +2386,7 @@ namespace RevitViewPlacer
                 .ToList();
 
             Color buildingFill = config?.BuildingColor ?? new Color(255, 255, 255);
-            Color asphaltFill = config?.AsphaltColor ?? new Color(90, 95, 105);
+            Color asphaltFill = config?.AsphaltColor ?? new Color(222, 224, 227);
             Color pavingFill = config?.PavingColor ?? new Color(228, 222, 210);
             Color greenFill = config?.GreenColor ?? new Color(152, 210, 136);
             Color curbFill = config?.CurbColor ?? new Color(185, 190, 195);

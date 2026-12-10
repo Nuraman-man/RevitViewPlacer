@@ -179,13 +179,13 @@ namespace RevitViewPlacer
 
         // Цвета слоев
         public RevitColor BuildingColor { get; set; } = new RevitColor(255, 255, 255);
-        public RevitColor AsphaltColor { get; set; } = new RevitColor(60, 64, 70);
+        public RevitColor AsphaltColor { get; set; } = new RevitColor(222, 224, 227);
         public RevitColor PavingColor { get; set; } = new RevitColor(228, 222, 210);
         public RevitColor GreenColor { get; set; } = new RevitColor(152, 210, 136);
         public RevitColor CurbColor { get; set; } = new RevitColor(185, 190, 195);
 
         // Названия выбранных текстур каждого слоя
-        public string AsphaltTextureName { get; set; } = "Тёмно-серый асфальт (ГОСТ)";
+        public string AsphaltTextureName { get; set; } = "Светло-серый асфальт";
         public string PavingTextureName { get; set; } = "Тротуарная плитка (бежевая)";
         public string GreenTextureName { get; set; } = "Изумрудный газон";
         public string CurbTextureName { get; set; } = "Бетонный бордюр (ГОСТ)";
@@ -678,7 +678,7 @@ namespace RevitViewPlacer
             _swatchAsphalt = CreateTextureSwatch(GetSelectedAsphaltBrush());
             _cbAsphaltTexture = CreateStyledComboBox(
             [
-                "Тёмно-серый асфальт (ГОСТ #3C4043)",
+                "Светло-серый асфальт (#DEE0E3)",
                 "Классический битумный асфальт (#5A5F69)",
                 "Светло-серый асфальтобетон (#787F8B)",
                 "Графитовый асфальт крупнозернистый (#282A2E)",
@@ -2308,7 +2308,7 @@ namespace RevitViewPlacer
                 GreenColor = GetSelectedGreenRevitColor(),
                 CurbColor = GetSelectedCurbRevitColor(),
 
-                AsphaltTextureName = _cbAsphaltTexture.SelectedItem?.ToString() ?? "Тёмно-серый асфальт",
+                AsphaltTextureName = _cbAsphaltTexture.SelectedItem?.ToString() ?? "Светло-серый асфальт",
                 PavingTextureName = _cbPavingTexture.SelectedItem?.ToString() ?? "Тротуарная плитка",
                 GreenTextureName = _cbGreenTexture.SelectedItem?.ToString() ?? "Изумрудный газон",
                 CurbTextureName = _cbCurbTexture.SelectedItem?.ToString() ?? "Бетонный бордюр",
@@ -2656,7 +2656,7 @@ namespace RevitViewPlacer
                 2 => new WpfSolidColorBrush(WpfColor.FromRgb(120, 127, 139)),
                 3 => new WpfSolidColorBrush(WpfColor.FromRgb(40, 42, 46)),
                 4 => new WpfSolidColorBrush(WpfColor.FromRgb(70, 75, 83)),
-                _ => new WpfSolidColorBrush(WpfColor.FromRgb(60, 64, 70))
+                _ => new WpfSolidColorBrush(WpfColor.FromRgb(222, 224, 227))
             };
         }
 
@@ -2669,7 +2669,7 @@ namespace RevitViewPlacer
                 2 => new RevitColor(120, 127, 139),
                 3 => new RevitColor(40, 42, 46),
                 4 => new RevitColor(70, 75, 83),
-                _ => new RevitColor(60, 64, 70)
+                _ => new RevitColor(222, 224, 227)
             };
         }
 
